@@ -36,6 +36,25 @@ class BillCreate(BaseModel):
     items: list[BillItemInput]
 
 
+class SubscriptionCreate(BaseModel):
+    name: str
+    category: str = "Subscription"
+    payment_method: str = "UPI AutoPay"
+    promo_price: float | None = None
+    standard_price: float | None = None
+    promo_days: int | None = None
+
+
+class BillItemInput(BaseModel):
+    label: str
+    amount: float
+
+
+class BillCreate(BaseModel):
+    billing_month: str
+    items: list[BillItemInput]
+
+
 @app.post("/auth/register")
 def register_user(user: Users):
     if functions.register_user(user_name=user.user_name, password=user.password, user_role="user") is True:

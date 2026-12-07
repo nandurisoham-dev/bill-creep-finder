@@ -4,7 +4,7 @@ import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from dotenv import load_dotenv
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, create_engine
+from sqlalchemy import Boolean, Column, Date, DateTime, Float, ForeignKey, Integer, String, create_engine
 from sqlalchemy.orm import Session, declarative_base
 
 load_dotenv()
@@ -22,6 +22,7 @@ os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
 
 Base = declarative_base()
+
 
 class Users(Base):
     __tablename__ = "users"
@@ -43,6 +44,7 @@ class Subscription(Base):
     promo_price = Column(Float, nullable=True)
     standard_price = Column(Float, nullable=True)
     promo_days_left = Column(Integer, nullable=True)
+    promo_ends_on = Column(Date, nullable=True)
     status = Column(String, default="Active")
     created_at = Column(DateTime, default=datetime.now)
 
@@ -73,6 +75,8 @@ class SmsAlert(Base):
     user_name = Column(String, unique=True)
     phone = Column(String, default="")
     enabled = Column(Boolean, default=False)
+    email = Column(String, default="")
+    email_enabled = Column(Boolean, default=False)
     min_hike_amount = Column(Float, default=50.0)
 
 
