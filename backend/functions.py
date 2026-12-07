@@ -4,7 +4,7 @@ import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
 from dotenv import load_dotenv
-from sqlalchemy import Boolean, Column, DateTime, Float, ForeignKey, Integer, String, create_engine
+from sqlalchemy import Boolean, Column, Date, DateTime, Float, ForeignKey, Integer, String, create_engine
 from sqlalchemy.orm import Session, declarative_base
 
 load_dotenv()
@@ -22,6 +22,7 @@ os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
 
 Base = declarative_base()
+
 
 class Users(Base):
     __tablename__ = "users"
@@ -43,6 +44,7 @@ class Subscription(Base):
     promo_price = Column(Float, nullable=True)
     standard_price = Column(Float, nullable=True)
     promo_days_left = Column(Integer, nullable=True)
+    promo_ends_on = Column(Date, nullable=True)
     status = Column(String, default="Active")
     created_at = Column(DateTime, default=datetime.now)
 
@@ -73,6 +75,8 @@ class SmsAlert(Base):
     user_name = Column(String, unique=True)
     phone = Column(String, default="")
     enabled = Column(Boolean, default=False)
+    email = Column(String, default="")
+    email_enabled = Column(Boolean, default=False)
     min_hike_amount = Column(Float, default=50.0)
 
 
@@ -148,3 +152,107 @@ def refresh_tokens(refresh_token: str):
         "access_token": create_token(username=username, token_type="access", user_role=role),
         "refresh_token": create_token(username=username, token_type="refresh", user_role=role),
     }
+
+
+def add_subscription(
+    user_name: str,
+    name: str,
+    category: str = "Subscription",
+    payment_method: str = "UPI AutoPay",
+    promo_price: float | None = None,
+    standard_price: float | None = None,
+    promo_days: int | None = None,
+):
+    clean_name = (name or "").strip()
+    if not clean_name:
+        return None
+    if promo_price is not None and promo_price < 0:
+        return "invalid_amount"
+    if standard_price is not None and standard_price < 0:
+        return "invalid_amount"
+    if promo_days is not None and promo_days < 0:
+        return "invalid_amount"
+
+    today = datetime.now(timezone.utc).date()
+    promo_ends_on = (today + timedelta(days=int(promo_days))) if promo_days is not None else None
+    promo_days_left = int(promo_days) if promo_days is not None else None
+
+    session = Session(engine)
+    sub = Subscription(
+        user_name=user_name,
+        name=clean_name,
+        category=(category or "Subscription").strip(),
+        payment_method=(payment_method or "UPI AutoPay").strip(),
+        promo_price=promo_price,
+        standard_price=standard_price,
+        promo_days_left=promo_days_left,
+        promo_ends_on=promo_ends_on,
+        status="Active",
+    )
+    session.add(sub)
+    session.commit()
+
+    days_left = (
+        max(0, (sub.promo_ends_on - datetime.now(timezone.utc).date()).days)
+        if sub.promo_ends_on is not None
+        else None
+    )
+    result = {
+        "id": sub.id,
+        "user_name": sub.user_name,
+        "name": sub.name,
+        "category": sub.category,
+        "payment_method": sub.payment_method,
+        "promo_price": sub.promo_price,
+        "standard_price": sub.standard_price,
+        "promo_days_left": days_left,
+        "promo_ends_on": sub.promo_ends_on.isoformat() if sub.promo_ends_on else None,
+        "status": sub.status,
+    }
+    session.close()
+    return result
+
+
+def add_bill(user_name: str, sub_id: int, billing_month: str, items: list[dict]):
+    session = Session(engine)
+    sub = session.query(Subscription).filter_by(id=sub_id, user_name=user_name).first()
+    if sub is None:
+        session.close()
+        return None
+    if not items:
+        session.close()
+        return "empty_items"
+    for item in items:
+        if float(item["amount"]) < 0:
+            session.close()
+            return "invalid_amount"
+
+    total_amount = round(sum(float(item["amount"]) for item in items), 2)
+    bill = Bill(
+        subscription_id=sub.id,
+        billing_month=(billing_month or "").strip(),
+        total_amount=total_amount,
+    )
+    session.add(bill)
+    session.flush()
+
+    saved_items = []
+    for item in items:
+        row = BillItem(
+            bill_id=bill.id,
+            label=(item["label"] or "Charge").strip(),
+            amount=round(float(item["amount"]), 2),
+        )
+        session.add(row)
+        saved_items.append({"label": row.label, "amount": row.amount})
+
+    session.commit()
+    result = {
+        "id": bill.id,
+        "subscription_id": bill.subscription_id,
+        "billing_month": bill.billing_month,
+        "total_amount": bill.total_amount,
+        "items": saved_items,
+    }
+    session.close()
+    return result
