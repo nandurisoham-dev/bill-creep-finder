@@ -125,5 +125,5 @@ Protected endpoints require the `token` header containing a valid JWT `access_to
 | :--- | :--- | :--- |
 | **Soham** (Lead & Integration) | `POST /auth/register`, `POST /auth/login`, `POST /auth/refresh` | SQLAlchemy schema (`Users`, `Subscription`, `Bill`, `BillItem`, `SmsAlert`), Argon2 + JWT auth, `/app/data/bill_creep.db` volume mount, and final merge |
 | **Abrar** | `POST /subscriptions`, `POST /subscriptions/{sub_id}/bills` | Subscription creation form (category, payment method, promo pricing, days left), monthly bill/line-item logging, and input validation testing |
-| **Tanush** | `GET /dashboard` | Creep Score & annualized leak calculation, `top_creep_score` prioritization, monthly score history SVG chart, and suggestions/playbook rendering |
-| **Hemanth** | `PATCH /subscriptions/{sub_id}/action`, `DELETE /subscriptions/{sub_id}`, `PATCH /alerts/sms` | Subscription status actions, delete flow, SMS alert configuration/preview UI, and cross-platform (iOS/Android/Desktop) QA |
+| **Tanush** | `GET /dashboard`, `PATCH /subscriptions/{sub_id}/action` | Creep Score & annualized leak calculation, `top_creep_score` prioritization, monthly score history SVG chart, and suggestions/playbook rendering |
+| **Hemanth** | `DELETE /subscriptions/{sub_id}`, `PATCH /alerts/sms` | Subscription status actions, delete flow, SMS alert configuration/preview UI, and cross-platform (iOS/Android/Desktop) QA |
