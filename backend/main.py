@@ -17,6 +17,24 @@ class Users(BaseModel):
     user_name: str
     password: str
 
+class SubscriptionCreate(BaseModel):
+    name: str
+    category: str = "Subscription"
+    payment_method: str = "UPI AutoPay"
+    promo_price: float | None = None
+    standard_price: float | None = None
+    promo_days_left: int | None = None
+
+
+class BillItemInput(BaseModel):
+    label: str
+    amount: float
+
+
+class BillCreate(BaseModel):
+    billing_month: str
+    items: list[BillItemInput]
+
 
 class SubscriptionCreate(BaseModel):
     name: str
@@ -59,9 +77,8 @@ def refresh(refresh_token: str = Body(..., embed=True)):
         raise HTTPException(status_code=401, detail="Invalid or Expired Token")
     return tokens
 
-
 @app.post("/subscriptions", status_code=201)
-def create_subscription(payload: SubscriptionCreate, authorization: str = Header(...)):
+def create_subscription(payload: SubscriptionCreate, authorization: str | None = Header(default=None)):
     user_payload = functions.verify_token(token=authorization, token_type="access")
     if not user_payload:
         raise HTTPException(status_code=401, detail="Invalid or expired access token")
@@ -72,17 +89,15 @@ def create_subscription(payload: SubscriptionCreate, authorization: str = Header
         payment_method=payload.payment_method,
         promo_price=payload.promo_price,
         standard_price=payload.standard_price,
-        promo_days=payload.promo_days,
+        promo_days_left=payload.promo_days_left,
     )
     if not sub:
         raise HTTPException(status_code=400, detail="Subscription name is required")
-    if sub == "invalid_amount":
-        raise HTTPException(status_code=400, detail="Amounts and promo_days must be non-negative")
     return sub
 
 
 @app.post("/subscriptions/{sub_id}/bills", status_code=201)
-def create_bill(sub_id: int, payload: BillCreate, authorization: str = Header(...)):
+def create_bill(sub_id: int, payload: BillCreate, authorization: str | None = Header(default=None)):
     user_payload = functions.verify_token(token=authorization, token_type="access")
     if not user_payload:
         raise HTTPException(status_code=401, detail="Invalid or expired access token")
@@ -97,6 +112,4 @@ def create_bill(sub_id: int, payload: BillCreate, authorization: str = Header(..
         raise HTTPException(status_code=404, detail="Subscription not found")
     if bill == "empty_items":
         raise HTTPException(status_code=400, detail="At least one bill item is required")
-    if bill == "invalid_amount":
-        raise HTTPException(status_code=400, detail="Bill item amounts must be non-negative")
     return bill

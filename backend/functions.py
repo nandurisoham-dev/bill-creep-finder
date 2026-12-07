@@ -153,7 +153,6 @@ def refresh_tokens(refresh_token: str):
         "refresh_token": create_token(username=username, token_type="refresh", user_role=role),
     }
 
-
 def add_subscription(
     user_name: str,
     name: str,
@@ -161,7 +160,7 @@ def add_subscription(
     payment_method: str = "UPI AutoPay",
     promo_price: float | None = None,
     standard_price: float | None = None,
-    promo_days: int | None = None,
+    promo_days_left: int | None = None,
 ):
     clean_name = (name or "").strip()
     if not clean_name:
@@ -170,12 +169,8 @@ def add_subscription(
         return "invalid_amount"
     if standard_price is not None and standard_price < 0:
         return "invalid_amount"
-    if promo_days is not None and promo_days < 0:
+    if promo_days_left is not None and promo_days_left < 0:
         return "invalid_amount"
-
-    today = datetime.now(timezone.utc).date()
-    promo_ends_on = (today + timedelta(days=int(promo_days))) if promo_days is not None else None
-    promo_days_left = int(promo_days) if promo_days is not None else None
 
     session = Session(engine)
     sub = Subscription(
@@ -186,17 +181,10 @@ def add_subscription(
         promo_price=promo_price,
         standard_price=standard_price,
         promo_days_left=promo_days_left,
-        promo_ends_on=promo_ends_on,
         status="Active",
     )
     session.add(sub)
     session.commit()
-
-    days_left = (
-        max(0, (sub.promo_ends_on - datetime.now(timezone.utc).date()).days)
-        if sub.promo_ends_on is not None
-        else None
-    )
     result = {
         "id": sub.id,
         "user_name": sub.user_name,
@@ -205,8 +193,7 @@ def add_subscription(
         "payment_method": sub.payment_method,
         "promo_price": sub.promo_price,
         "standard_price": sub.standard_price,
-        "promo_days_left": days_left,
-        "promo_ends_on": sub.promo_ends_on.isoformat() if sub.promo_ends_on else None,
+        "promo_days_left": sub.promo_days_left,
         "status": sub.status,
     }
     session.close()
