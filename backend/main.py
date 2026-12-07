@@ -37,6 +37,10 @@ class BillCreate(BaseModel):
     items: list[BillItemInput]
 
 
+class ActionUpdate(BaseModel):
+    action: str
+
+
 @app.post("/auth/register")
 def register_user(user: Users):
     if functions.register_user(user_name=user.user_name, password=user.password, user_role="user") is True:
@@ -100,3 +104,32 @@ def create_bill(sub_id: int, payload: BillCreate, authorization: str = Header(..
     if bill == "invalid_amount":
         raise HTTPException(status_code=400, detail="Bill item amounts must be non-negative")
     return bill
+
+
+@app.get("/dashboard")
+def dashboard(authorization: str = Header(...)):
+    user_payload = functions.verify_token(token=authorization, token_type="access")
+    if not user_payload:
+        raise HTTPException(status_code=401, detail="Invalid or expired access token")
+    return functions.get_dashboard_data(user_name=user_payload["username"])
+
+
+@app.patch("/subscriptions/{sub_id}/action")
+def update_subscription_action(
+    sub_id: int,
+    payload: ActionUpdate,
+    authorization: str = Header(...),
+):
+    user_payload = functions.verify_token(token=authorization, token_type="access")
+    if not user_payload:
+        raise HTTPException(status_code=401, detail="Invalid or expired access token")
+    result = functions.set_subscription_action(
+        user_name=user_payload["username"],
+        sub_id=sub_id,
+        action=payload.action,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Subscription not found")
+    if result == "invalid_action":
+        raise HTTPException(status_code=400, detail="Action must be Active, Downgraded, or Cancelled")
+    return result
