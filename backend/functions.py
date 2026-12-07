@@ -11,19 +11,17 @@ load_dotenv()
 
 ACCESS_TOKEN_EXPIRY = 15
 REFRESH_TOKEN_EXPIRY = 7 * 24 * 60
-SECRET_KEY = os.getenv("SECRET_KEY")
+SECRET_KEY = os.getenv("SECRET_KEY") or "dev-only-secret-key"
 ALGORITHM = "HS256"
 
 ph = PasswordHasher()
 
-DB_PATH = os.getenv("DB_PATH", "/app/data/bill_creep.db")
-if os.path.dirname(DB_PATH):
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "app", "data", "bill_creep.db")
+os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
 
 Base = declarative_base()
-
 
 class Users(Base):
     __tablename__ = "users"
