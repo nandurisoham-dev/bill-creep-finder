@@ -172,6 +172,10 @@ def add_subscription(
     if promo_days_left is not None and promo_days_left < 0:
         return "invalid_amount"
 
+    today = datetime.now(timezone.utc).date()
+    promo_ends_on = (today + timedelta(days=int(promo_days))) if promo_days is not None else None
+    promo_days_left = max(0, (promo_ends_on - today).days) if promo_ends_on is not None else None
+
     session = Session(engine)
     sub = Subscription(
         user_name=user_name,
@@ -194,6 +198,7 @@ def add_subscription(
         "promo_price": sub.promo_price,
         "standard_price": sub.standard_price,
         "promo_days_left": sub.promo_days_left,
+        "promo_ends_on": sub.promo_ends_on.isoformat() if sub.promo_ends_on else None,
         "status": sub.status,
     }
     session.close()
