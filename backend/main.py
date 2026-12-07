@@ -133,3 +133,40 @@ def update_subscription_action(
     if result == "invalid_action":
         raise HTTPException(status_code=400, detail="Action must be Active, Downgraded, or Cancelled")
     return result
+
+
+class SmsAlertUpdate(BaseModel):
+    phone: str | None = None
+    enabled: bool | None = None
+    email: str | None = None
+    email_enabled: bool | None = None
+    min_hike_amount: float | None = None
+
+
+@app.delete("/subscriptions/{sub_id}")
+def remove_subscription(sub_id: int, authorization: str = Header(...)):
+    user_payload = functions.verify_token(token=authorization, token_type="access")
+    if not user_payload:
+        raise HTTPException(status_code=401, detail="Invalid or expired access token")
+    deleted = functions.delete_subscription(user_name=user_payload["username"], sub_id=sub_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Subscription not found")
+    return {"message": "Subscription deleted", "id": sub_id}
+
+
+@app.patch("/alerts/sms")
+def configure_sms_alert(payload: SmsAlertUpdate, authorization: str = Header(...)):
+    user_payload = functions.verify_token(token=authorization, token_type="access")
+    if not user_payload:
+        raise HTTPException(status_code=401, detail="Invalid or expired access token")
+    result = functions.update_sms_alert(
+        user_name=user_payload["username"],
+        phone=payload.phone,
+        enabled=payload.enabled,
+        email=payload.email,
+        email_enabled=payload.email_enabled,
+        min_hike_amount=payload.min_hike_amount,
+    )
+    if result == "invalid_amount":
+        raise HTTPException(status_code=400, detail="min_hike_amount must be non-negative")
+    return result

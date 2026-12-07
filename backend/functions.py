@@ -375,3 +375,71 @@ def get_dashboard_data(user_name: str) -> dict:
         "monthly_history": monthly_history,
         "suggestions": suggestions,
     }
+
+
+def delete_subscription(user_name: str, sub_id: int) -> bool:
+    session = Session(engine)
+    sub = session.query(Subscription).filter_by(id=sub_id, user_name=user_name).first()
+    if sub is None:
+        session.close()
+        return False
+
+    bills = session.query(Bill).filter_by(subscription_id=sub.id).all()
+    for bill in bills:
+        session.query(BillItem).filter_by(bill_id=bill.id).delete()
+        session.delete(bill)
+
+    session.delete(sub)
+    session.commit()
+    session.close()
+    return True
+
+
+def update_sms_alert(
+    user_name: str,
+    phone: str | None = None,
+    enabled: bool | None = None,
+    email: str | None = None,
+    email_enabled: bool | None = None,
+    min_hike_amount: float | None = None,
+):
+    if min_hike_amount is not None and float(min_hike_amount) < 0:
+        return "invalid_amount"
+
+    session = Session(engine)
+    alert = session.query(SmsAlert).filter_by(user_name=user_name).first()
+    if alert is None:
+        alert = SmsAlert(user_name=user_name)
+        session.add(alert)
+
+    if phone is not None:
+        alert.phone = phone.strip()
+    if enabled is not None:
+        alert.enabled = bool(enabled)
+    if email is not None:
+        alert.email = email.strip()
+    if email_enabled is not None:
+        alert.email_enabled = bool(email_enabled)
+    if min_hike_amount is not None:
+        alert.min_hike_amount = float(min_hike_amount)
+
+    session.commit()
+    threshold = alert.min_hike_amount if alert.min_hike_amount is not None else 50.0
+    sms_status = "ON" if alert.enabled else "OFF"
+    email_status = "ON" if alert.email_enabled else "OFF"
+    preview = (
+        f"SMS ({sms_status}): {alert.phone or 'unconfigured'} | "
+        f"Email ({email_status}): {alert.email or 'unconfigured'} | "
+        f"Trigger: hike >= ₹{threshold:.2f}"
+    )
+    data = {
+        "user_name": alert.user_name,
+        "phone": alert.phone,
+        "enabled": alert.enabled,
+        "email": alert.email,
+        "email_enabled": alert.email_enabled,
+        "min_hike_amount": threshold,
+        "preview": preview,
+    }
+    session.close()
+    return data
