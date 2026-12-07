@@ -153,6 +153,7 @@ def refresh_tokens(refresh_token: str):
         "refresh_token": create_token(username=username, token_type="refresh", user_role=role),
     }
 
+
 def add_subscription(
     user_name: str,
     name: str,
@@ -160,7 +161,7 @@ def add_subscription(
     payment_method: str = "UPI AutoPay",
     promo_price: float | None = None,
     standard_price: float | None = None,
-    promo_days_left: int | None = None,
+    promo_days: int | None = None,
 ):
     clean_name = (name or "").strip()
     if not clean_name:
@@ -169,7 +170,7 @@ def add_subscription(
         return "invalid_amount"
     if standard_price is not None and standard_price < 0:
         return "invalid_amount"
-    if promo_days_left is not None and promo_days_left < 0:
+    if promo_days is not None and promo_days < 0:
         return "invalid_amount"
 
     today = datetime.now(timezone.utc).date()
@@ -185,6 +186,7 @@ def add_subscription(
         promo_price=promo_price,
         standard_price=standard_price,
         promo_days_left=promo_days_left,
+        promo_ends_on=promo_ends_on,
         status="Active",
     )
     session.add(sub)
