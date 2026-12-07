@@ -243,3 +243,117 @@ def add_bill(user_name: str, sub_id: int, billing_month: str, items: list[dict])
     }
     session.close()
     return result
+
+def _clamp_score(val: float) -> int:
+    return max(0, min(100, round(val)))
+
+
+def analyze_subscription(sub: Subscription, bills: list[Bill]) -> dict:
+    ordered_bills = sorted(bills, key=lambda b: (b.billing_month or "", b.id))
+    latest_bill = ordered_bills[-1].total_amount if ordered_bills else (sub.standard_price or sub.promo_price or 0.0)
+    previous_bill = ordered_bills[-2].total_amount if len(ordered_bills) >= 2 else (sub.promo_price or latest_bill)
+
+    monthly_delta = round(latest_bill - previous_bill, 2)
+    pct_hike = round(((latest_bill - previous_bill) / previous_bill) * 100, 1) if previous_bill > 0 else 0.0
+
+    promo_gap = 0.0
+    if sub.promo_price is not None and sub.standard_price is not None and sub.standard_price > sub.promo_price:
+        promo_gap = round(sub.standard_price - sub.promo_price, 2)
+
+    raw_leak = max(monthly_delta, 0.0) + promo_gap
+    annualized_leak = round(raw_leak * 12, 2) if sub.status == "Active" else 0.0
+
+    creep_score = 0
+    if sub.status == "Active":
+        hike_component = max(0.0, pct_hike) * 1.2
+        promo_component = (
+            25.0
+            if (promo_gap > 0 and (sub.promo_days_left is None or sub.promo_days_left <= 30))
+            else (10.0 if promo_gap > 0 else 0.0)
+        )
+        creep_score = _clamp_score(hike_component + promo_component)
+
+    suggestion = "No major creep detected."
+    if sub.status == "Cancelled":
+        suggestion = "Cancelled — verify billing stops on next cycle."
+    elif sub.status == "Downgraded":
+        suggestion = "Downgraded — confirm lower tier reflects on next bill."
+    elif promo_gap > 0:
+        suggestion = f"Promo gap of ₹{promo_gap:.2f}/mo vs standard price — consider downgrading or cancelling before renewal."
+    elif monthly_delta > 0:
+        suggestion = f"Billed ₹{monthly_delta:.2f} higher than prior cycle ({pct_hike}% hike) — review add-ons."
+
+    return {
+        "id": sub.id,
+        "name": sub.name,
+        "category": sub.category,
+        "payment_method": sub.payment_method,
+        "status": sub.status,
+        "latest_bill": round(latest_bill, 2),
+        "previous_bill": round(previous_bill, 2),
+        "monthly_delta": monthly_delta,
+        "pct_hike": pct_hike,
+        "annualized_leak": annualized_leak,
+        "creep_score": creep_score,
+        "suggestion": suggestion,
+    }
+
+
+def set_subscription_action(user_name: str, sub_id: int, action: str):
+    valid_actions = {"Active", "Downgraded", "Cancelled"}
+    clean_action = (action or "").strip().capitalize()
+    if clean_action not in valid_actions:
+        return "invalid_action"
+
+    session = Session(engine)
+    sub = session.query(Subscription).filter_by(id=sub_id, user_name=user_name).first()
+    if sub is None:
+        session.close()
+        return None
+
+    sub.status = clean_action
+    bills = session.query(Bill).filter_by(subscription_id=sub.id).all()
+    session.commit()
+    analyzed = analyze_subscription(sub, bills)
+    session.close()
+    return analyzed
+
+
+def get_dashboard_data(user_name: str) -> dict:
+    session = Session(engine)
+    subs = session.query(Subscription).filter_by(user_name=user_name).all()
+    all_bills = []
+    analyzed_subs = []
+
+    for sub in subs:
+        bills = session.query(Bill).filter_by(subscription_id=sub.id).all()
+        all_bills.extend(bills)
+        analyzed_subs.append(analyze_subscription(sub, bills))
+
+    analyzed_subs.sort(key=lambda item: item["creep_score"], reverse=True)
+
+    total_monthly_spend = round(sum(s["latest_bill"] for s in analyzed_subs if s["status"] == "Active"), 2)
+    total_annualized_leak = round(sum(s["annualized_leak"] for s in analyzed_subs), 2)
+    top_creep_score = analyzed_subs[0]["creep_score"] if analyzed_subs else 0
+
+    by_month = {}
+    for bill in all_bills:
+        month_key = bill.billing_month or "Unknown"
+        by_month[month_key] = round(by_month.get(month_key, 0.0) + float(bill.total_amount or 0.0), 2)
+
+    monthly_history = [
+        {"month": m, "total_spend": amt, "creep_score": _clamp_score(amt / 25.0)}
+        for m, amt in sorted(by_month.items())
+    ]
+
+    suggestions = [s["suggestion"] for s in analyzed_subs if s["status"] == "Active"][:5]
+    session.close()
+
+    return {
+        "top_creep_score": top_creep_score,
+        "total_monthly_spend": total_monthly_spend,
+        "total_annualized_leak": total_annualized_leak,
+        "subscriptions": analyzed_subs,
+        "monthly_history": monthly_history,
+        "suggestions": suggestions,
+    }

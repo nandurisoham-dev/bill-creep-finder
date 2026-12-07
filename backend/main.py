@@ -113,3 +113,35 @@ def create_bill(sub_id: int, payload: BillCreate, authorization: str | None = He
     if bill == "empty_items":
         raise HTTPException(status_code=400, detail="At least one bill item is required")
     return bill
+
+class ActionUpdate(BaseModel):
+    action: str
+
+
+@app.get("/dashboard")
+def dashboard(authorization: str | None = Header(default=None)):
+    user_payload = functions.verify_token(token=authorization, token_type="access")
+    if not user_payload:
+        raise HTTPException(status_code=401, detail="Invalid or expired access token")
+    return functions.get_dashboard_data(user_name=user_payload["username"])
+
+
+@app.patch("/subscriptions/{sub_id}/action")
+def update_subscription_action(
+    sub_id: int,
+    payload: ActionUpdate,
+    authorization: str | None = Header(default=None),
+):
+    user_payload = functions.verify_token(token=authorization, token_type="access")
+    if not user_payload:
+        raise HTTPException(status_code=401, detail="Invalid or expired access token")
+    result = functions.set_subscription_action(
+        user_name=user_payload["username"],
+        sub_id=sub_id,
+        action=payload.action,
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="Subscription not found")
+    if result == "invalid_action":
+        raise HTTPException(status_code=400, detail="Action must be Active, Downgraded, or Cancelled")
+    return result
