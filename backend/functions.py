@@ -239,4 +239,3 @@ def add_bill(user_name: str, sub_id: int, billing_month: str, items: list[dict])
     }
     session.close()
     return result
-    }
