@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage
 import json
 import os
@@ -290,6 +290,8 @@ def add_subscription(
     promo_price: float | None = None,
     standard_price: float | None = None,
     promo_days: int | None = None,
+    started_on: date | None = None,
+    promo_ends_on: date | None = None,
 ):
     clean_name = (name or "").strip()
     if not clean_name:
@@ -302,8 +304,17 @@ def add_subscription(
         return "invalid_amount"
 
     today = datetime.now(timezone.utc).date()
-    promo_ends_on = (today + timedelta(days=int(promo_days))) if promo_days is not None else None
-    promo_days_left = max(0, (promo_ends_on - today).days) if promo_ends_on is not None else None
+    start_date = started_on or today
+
+    if promo_ends_on is not None:
+        end_date = promo_ends_on
+        promo_days_left = max(0, (end_date - today).days)
+    elif promo_days is not None:
+        end_date = start_date + timedelta(days=int(promo_days))
+        promo_days_left = max(0, (end_date - today).days)
+    else:
+        end_date = None
+        promo_days_left = None
 
     session = Session(engine)
     sub = Subscription(
@@ -314,8 +325,9 @@ def add_subscription(
         promo_price=promo_price,
         standard_price=standard_price,
         promo_days_left=promo_days_left,
-        promo_ends_on=promo_ends_on,
+        promo_ends_on=end_date,
         status="Active",
+        created_at=datetime.combine(start_date, datetime.min.time()),
     )
     session.add(sub)
     session.commit()
@@ -325,6 +337,7 @@ def add_subscription(
         "name": sub.name,
         "category": sub.category,
         "payment_method": sub.payment_method,
+        "started_on": sub.created_at.date().isoformat() if sub.created_at else None,
         "promo_price": sub.promo_price,
         "standard_price": sub.standard_price,
         "promo_days_left": _compute_promo_days_left(sub),
@@ -333,7 +346,6 @@ def add_subscription(
     }
     session.close()
     return result
-
 
 def add_bill(user_name: str, sub_id: int, billing_month: str, items: list[dict]):
     session = Session(engine)

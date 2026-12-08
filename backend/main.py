@@ -25,10 +25,11 @@ class Users(BaseModel):
 
 class SubscriptionCreate(BaseModel):
     name: str = Field(..., min_length=1)
-    category: str = Field(..., min_length=1)
-    payment_method: str = Field(..., min_length=1)
-    standard_price: float = Field(..., gt=0)
+    category: str = Field(default="Subscription", min_length=1)
+    payment_method: str = Field(default="UPI AutoPay", min_length=1)
+    standard_price: float | None = Field(default=None, ge=0)
     promo_price: Optional[float] = Field(default=None, ge=0)
+    promo_days: int | None = Field(default=None, ge=0)
     promo_start_date: Optional[date] = None
     promo_end_date: Optional[date] = None
 
@@ -88,6 +89,8 @@ def create_subscription(payload: SubscriptionCreate, authorization: str = Header
         promo_price=payload.promo_price,
         standard_price=payload.standard_price,
         promo_days=payload.promo_days,
+        started_on=payload.promo_start_date,
+        promo_ends_on=payload.promo_end_date,
     )
     if not sub:
         raise HTTPException(status_code=400, detail="Subscription name is required")
