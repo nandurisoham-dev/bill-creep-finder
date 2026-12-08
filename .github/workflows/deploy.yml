@@ -1,4 +1,4 @@
-name: Build and Deploy to EC2
+name: Deploy Bill Creep Finder API
 
 on:
   push:
@@ -6,9 +6,8 @@ on:
       - main
 
 jobs:
-  deploy:
+  build-and-push:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -19,32 +18,33 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and push Docker image
+      - name: Build and push v2 image
         uses: docker/build-push-action@v6
         with:
           context: ./backend
-          file: ./backend/Dockerfile
+          file: ./backend/dockerfile
           push: true
-          tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/bill-creep-finder-api:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/bill-creep-finder-api:${{ github.sha }}
+          tags: soham9948/bill-creep-finder-api:v2
 
-      - name: Deploy on EC2 via SSH
-        uses: appleboy/ssh-action@v1.2.0
+  deploy-ec2:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy container on EC2
+        uses: appleboy/ssh-action@v1.0.3
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ${{ secrets.EC2_USER }}
           key: ${{ secrets.EC2_SSH_KEY }}
           script: |
+            set -e
             mkdir -p ~/bill-creep-finder-data
-            docker pull ${{ secrets.DOCKERHUB_USERNAME }}/bill-creep-finder-api:latest
-            docker stop bill-creep-finder-api || true
-            docker rm bill-creep-finder-api || true
+            docker login -u "${{ secrets.DOCKERHUB_USERNAME }}" -p "${{ secrets.DOCKERHUB_TOKEN }}"
+            docker pull soham9948/bill-creep-finder-api:v2
+            docker rm -f bill-creep-finder-api || true
             docker run -d \
               --name bill-creep-finder-api \
               --restart unless-stopped \
-              --env-file ~/bill-creep-finder/.env \
               -v ~/bill-creep-finder-data:/app/data \
               -p 8001:8001 \
-              ${{ secrets.DOCKERHUB_USERNAME }}/bill-creep-finder-api:latest
-            docker image prune -f
+              soham9948/bill-creep-finder-api:v2

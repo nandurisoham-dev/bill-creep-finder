@@ -32,10 +32,14 @@ FAST2SMS_API_KEY = os.getenv("FAST2SMS_API_KEY", "")
 
 ph = PasswordHasher()
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "app", "data", "bill_creep.db")
+DEFAULT_DB_PATH = "/app/data/bill_creep.db" if os.path.isdir("/app/data") or os.name != "nt" else os.path.join(os.path.dirname(os.path.abspath(__file__)), "app", "data", "bill_creep.db")
+DB_PATH = os.getenv("DB_PATH") or DEFAULT_DB_PATH
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-engine = create_engine(f"sqlite:///{DB_PATH}", connect_args={"check_same_thread": False})
+DATABASE_URL = os.getenv("DATABASE_URL") or f"sqlite:///{DB_PATH}"
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
+)
 
 Base = declarative_base()
 
