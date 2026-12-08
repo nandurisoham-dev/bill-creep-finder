@@ -1,7 +1,9 @@
 from fastapi import Body, FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 import functions
+from datetime import date
+from typing import Optional
 import os
 
 origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")
@@ -22,13 +24,19 @@ class Users(BaseModel):
 
 
 class SubscriptionCreate(BaseModel):
-    name: str
-    category: str = "Subscription"
-    payment_method: str = "UPI AutoPay"
-    promo_price: float | None = None
-    standard_price: float | None = None
-    promo_days: int | None = None
+    name: str = Field(..., min_length=1)
+    category: str = Field(..., min_length=1)
+    payment_method: str = Field(..., min_length=1)
+    standard_price: float = Field(..., gt=0)
+    promo_price: Optional[float] = Field(default=None, ge=0)
+    promo_start_date: Optional[date] = None
+    promo_end_date: Optional[date] = None
 
+    @model_validator(mode="after")
+    def validate_promo_dates(self):
+        if self.promo_end_date and self.promo_start_date and self.promo_end_date < self.promo_start_date:
+            raise ValueError("promo_end_date cannot be before promo_start_date")
+        return self
 
 class BillItemInput(BaseModel):
     label: str
