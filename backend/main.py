@@ -2,12 +2,15 @@ from fastapi import Body, FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import functions
+import os
+
+origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")
 
 app = FastAPI()
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[o.strip() for o in origins if o.strip()],
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -49,7 +52,7 @@ def register_user(user: Users):
 
 
 @app.post("/auth/login")
-def login(username=Body(), password=Body()):
+def login(username: str = Body(...), password: str = Body(...)):
     tokens = functions.verify_login(username=username, password=password)
     if not tokens:
         raise HTTPException(status_code=401, detail="Invalid credentials")

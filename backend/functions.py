@@ -1,5 +1,9 @@
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+import json
 import os
+import smtplib
+from urllib import parse, request
 import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
@@ -13,6 +17,18 @@ ACCESS_TOKEN_EXPIRY = 15
 REFRESH_TOKEN_EXPIRY = 7 * 24 * 60
 SECRET_KEY = os.getenv("SECRET_KEY") or "dev-only-secret-key"
 ALGORITHM = "HS256"
+
+SMTP_HOST = os.getenv("SMTP_HOST", "")
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_USER = os.getenv("SMTP_USER", "")
+SMTP_PASS = os.getenv("SMTP_PASS", "")
+SMTP_FROM = os.getenv("SMTP_FROM") or SMTP_USER
+
+SMS_PROVIDER = (os.getenv("SMS_PROVIDER") or "").strip().lower()
+TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
+TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "")
+TWILIO_FROM_NUMBER = os.getenv("TWILIO_FROM_NUMBER", "")
+FAST2SMS_API_KEY = os.getenv("FAST2SMS_API_KEY", "")
 
 ph = PasswordHasher()
 
@@ -92,6 +108,103 @@ def _compute_promo_days_left(sub: Subscription) -> int | None:
     if sub.promo_ends_on is not None:
         return max(0, (sub.promo_ends_on - today).days)
     return sub.promo_days_left
+
+
+def send_hike_email(
+    to_email: str,
+    sub_name: str,
+    billing_month: str,
+    previous_amount: float,
+    new_amount: float,
+    hike: float,
+):
+    if not (SMTP_HOST and SMTP_USER and SMTP_PASS and to_email):
+        return False
+
+    msg = EmailMessage()
+    msg["Subject"] = f"Bill Creep Alert: {sub_name} increased by Rs.{hike:.2f}"
+    msg["From"] = SMTP_FROM
+    msg["To"] = to_email
+    msg.set_content(
+        f"Hi,\n\n"
+        f"Your bill for '{sub_name}' ({billing_month or 'current cycle'}) increased.\n"
+        f"Previous bill: Rs.{previous_amount:.2f}\n"
+        f"New bill: Rs.{new_amount:.2f}\n"
+        f"Hike: Rs.{hike:.2f}\n"
+    )
+
+    try:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10) as server:
+            server.starttls()
+            server.login(SMTP_USER, SMTP_PASS)
+            server.send_message(msg)
+        return True
+    except Exception:
+        return False
+
+
+def send_hike_sms(
+    to_phone: str,
+    sub_name: str,
+    previous_amount: float,
+    new_amount: float,
+    hike: float,
+):
+    clean_phone = (to_phone or "").strip()
+    if not clean_phone or not SMS_PROVIDER:
+        return False
+
+    text = (
+        f"Bill Creep Alert: {sub_name} rose from Rs.{previous_amount:.2f} "
+        f"to Rs.{new_amount:.2f} (+Rs.{hike:.2f})."
+    )
+
+    try:
+        if SMS_PROVIDER == "twilio":
+            if not (TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER):
+                return False
+            url = f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Messages.json"
+            body = parse.urlencode({
+                "To": clean_phone,
+                "From": TWILIO_FROM_NUMBER,
+                "Body": text,
+            }).encode("utf-8")
+            req = request.Request(url, data=body, method="POST")
+            auth_mgr = request.HTTPPasswordMgrWithDefaultRealm()
+            auth_mgr.add_password(None, url, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
+            opener = request.build_opener(request.HTTPBasicAuthHandler(auth_mgr))
+            with opener.open(req, timeout=10) as resp:
+                return 200 <= resp.status < 300
+
+        if SMS_PROVIDER == "fast2sms":
+            if not FAST2SMS_API_KEY:
+                return False
+            digits_only = clean_phone.lstrip("+")
+            if digits_only.startswith("91") and len(digits_only) == 12:
+                digits_only = digits_only[2:]
+            url = "https://www.fast2sms.com/dev/bulkV2"
+            payload = json.dumps({
+                "route": "q",
+                "message": text,
+                "language": "english",
+                "flash": 0,
+                "numbers": digits_only,
+            }).encode("utf-8")
+            req = request.Request(
+                url,
+                data=payload,
+                headers={
+                    "authorization": FAST2SMS_API_KEY,
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            with request.urlopen(req, timeout=10) as resp:
+                return 200 <= resp.status < 300
+
+        return False
+    except Exception:
+        return False
 
 
 def create_token(username: str, token_type: str, user_role: str = "user"):
@@ -232,6 +345,14 @@ def add_bill(user_name: str, sub_id: int, billing_month: str, items: list[dict])
             session.close()
             return "invalid_amount"
 
+    prior_bills = (
+        session.query(Bill)
+        .filter_by(subscription_id=sub.id)
+        .order_by(Bill.id.desc())
+        .all()
+    )
+    previous_amount = float(prior_bills[0].total_amount) if prior_bills else None
+
     total_amount = round(sum(float(item["amount"]) for item in items), 2)
     bill = Bill(
         subscription_id=sub.id,
@@ -251,7 +372,31 @@ def add_bill(user_name: str, sub_id: int, billing_month: str, items: list[dict])
         session.add(row)
         saved_items.append({"label": row.label, "amount": row.amount})
 
+    hike = round(total_amount - previous_amount, 2) if previous_amount is not None else 0.0
+    alert = session.query(SmsAlert).filter_by(user_name=user_name).first()
+
     session.commit()
+    if alert and previous_amount is not None:
+        threshold = float(alert.min_hike_amount if alert.min_hike_amount is not None else 50.0)
+        if hike >= threshold:
+            if alert.email_enabled and alert.email:
+                send_hike_email(
+                    to_email=alert.email,
+                    sub_name=sub.name,
+                    billing_month=bill.billing_month,
+                    previous_amount=previous_amount,
+                    new_amount=total_amount,
+                    hike=hike,
+                )
+            if alert.enabled and alert.phone:
+                send_hike_sms(
+                    to_phone=alert.phone,
+                    sub_name=sub.name,
+                    previous_amount=previous_amount,
+                    new_amount=total_amount,
+                    hike=hike,
+                )
+
     result = {
         "id": bill.id,
         "subscription_id": bill.subscription_id,
@@ -295,9 +440,9 @@ def analyze_subscription(sub: Subscription, bills: list[Bill]) -> dict:
     elif sub.status == "Downgraded":
         suggestion = "Downgraded — confirm lower tier reflects on next bill."
     elif promo_gap > 0:
-        suggestion = f"Promo gap of ₹{promo_gap:.2f}/mo vs standard price — consider downgrading or cancelling before renewal."
+        suggestion = f"Promo gap of Rs.{promo_gap:.2f}/mo vs standard price — consider downgrading or cancelling before renewal."
     elif monthly_delta > 0:
-        suggestion = f"Billed ₹{monthly_delta:.2f} higher than prior cycle ({pct_hike}% hike) — review add-ons."
+        suggestion = f"Billed Rs.{monthly_delta:.2f} higher than prior cycle ({pct_hike}% hike) — review add-ons."
 
     return {
         "id": sub.id,
@@ -430,7 +575,7 @@ def update_sms_alert(
     preview = (
         f"SMS ({sms_status}): {alert.phone or 'unconfigured'} | "
         f"Email ({email_status}): {alert.email or 'unconfigured'} | "
-        f"Trigger: hike >= ₹{threshold:.2f}"
+        f"Trigger: hike >= Rs.{threshold:.2f}"
     )
     data = {
         "user_name": alert.user_name,
