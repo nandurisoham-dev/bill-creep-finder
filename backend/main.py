@@ -1,14 +1,16 @@
-from fastapi import Body, FastAPI, HTTPException, Header
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, model_validator
-import functions
-from datetime import date
-from typing import Optional
 import os
+from datetime import date
+
+from fastapi import Body, Depends, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+import functions
 
 origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173").split(",")
 
-app = FastAPI()
+app = FastAPI(title="Bill Creep Finder")
 
 app.add_middleware(
     CORSMiddleware,
@@ -17,6 +19,20 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Registers the Swagger "Authorize" button. auto_error=False so we return a consistent 401.
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def current_user(creds: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)) -> str:
+    payload = functions.verify_token(token=creds.credentials, token_type="access") if creds else None
+    if not payload:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired access token",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return payload["username"]
+
 
 class Users(BaseModel):
     user_name: str
@@ -24,20 +40,34 @@ class Users(BaseModel):
 
 
 class SubscriptionCreate(BaseModel):
+    # Field names match functions.add_subscription() exactly.
+    model_config = {"json_schema_extra": {"examples": [{"name": "Netflix"}]}}
+
     name: str = Field(..., min_length=1)
-    category: str = Field(default="Subscription", min_length=1)
-    payment_method: str = Field(default="UPI AutoPay", min_length=1)
+    category: str | None = "Subscription"
+    payment_method: str | None = "UPI AutoPay"
     standard_price: float | None = Field(default=None, ge=0)
-    promo_price: Optional[float] = Field(default=None, ge=0)
+    promo_price: float | None = Field(default=None, ge=0)
     promo_days: int | None = Field(default=None, ge=0)
-    promo_start_date: Optional[date] = None
-    promo_end_date: Optional[date] = None
+    started_on: date | None = None
+    promo_ends_on: date | None = None
+
+    @field_validator(
+        "category", "payment_method", "standard_price", "promo_price",
+        "promo_days", "started_on", "promo_ends_on",
+        mode="before",
+    )
+    @classmethod
+    def blank_to_none(cls, v):
+        # Swagger/frontend forms often send "" for untouched fields.
+        return None if isinstance(v, str) and not v.strip() else v
 
     @model_validator(mode="after")
-    def validate_promo_dates(self):
-        if self.promo_end_date and self.promo_start_date and self.promo_end_date < self.promo_start_date:
-            raise ValueError("promo_end_date cannot be before promo_start_date")
+    def validate_dates(self):
+        if self.started_on and self.promo_ends_on and self.promo_ends_on < self.started_on:
+            raise ValueError("promo_ends_on cannot be before started_on")
         return self
+
 
 class BillItemInput(BaseModel):
     label: str
@@ -52,6 +82,16 @@ class BillCreate(BaseModel):
 class ActionUpdate(BaseModel):
     action: str
 
+
+class SmsAlertUpdate(BaseModel):
+    phone: str | None = None
+    enabled: bool | None = None
+    email: str | None = None
+    email_enabled: bool | None = None
+    min_hike_amount: float | None = None
+
+
+# ---------- Auth ----------
 
 @app.post("/auth/register")
 def register_user(user: Users):
@@ -76,22 +116,11 @@ def refresh(refresh_token: str = Body(..., embed=True)):
     return tokens
 
 
+# ---------- Subscriptions ----------
+
 @app.post("/subscriptions", status_code=201)
-def create_subscription(payload: SubscriptionCreate, authorization: str = Header(...)):
-    user_payload = functions.verify_token(token=authorization, token_type="access")
-    if not user_payload:
-        raise HTTPException(status_code=401, detail="Invalid or expired access token")
-    sub = functions.add_subscription(
-        user_name=user_payload["username"],
-        name=payload.name,
-        category=payload.category,
-        payment_method=payload.payment_method,
-        promo_price=payload.promo_price,
-        standard_price=payload.standard_price,
-        promo_days=payload.promo_days,
-        started_on=payload.promo_start_date,
-        promo_ends_on=payload.promo_end_date,
-    )
+def create_subscription(payload: SubscriptionCreate, user: str = Depends(current_user)):
+    sub = functions.add_subscription(user_name=user, **payload.model_dump())
     if not sub:
         raise HTTPException(status_code=400, detail="Subscription name is required")
     if sub == "invalid_amount":
@@ -100,16 +129,12 @@ def create_subscription(payload: SubscriptionCreate, authorization: str = Header
 
 
 @app.post("/subscriptions/{sub_id}/bills", status_code=201)
-def create_bill(sub_id: int, payload: BillCreate, authorization: str = Header(...)):
-    user_payload = functions.verify_token(token=authorization, token_type="access")
-    if not user_payload:
-        raise HTTPException(status_code=401, detail="Invalid or expired access token")
-    items_data = [{"label": i.label, "amount": i.amount} for i in payload.items]
+def create_bill(sub_id: int, payload: BillCreate, user: str = Depends(current_user)):
     bill = functions.add_bill(
-        user_name=user_payload["username"],
+        user_name=user,
         sub_id=sub_id,
         billing_month=payload.billing_month,
-        items=items_data,
+        items=[i.model_dump() for i in payload.items],
     )
     if bill is None:
         raise HTTPException(status_code=404, detail="Subscription not found")
@@ -120,28 +145,9 @@ def create_bill(sub_id: int, payload: BillCreate, authorization: str = Header(..
     return bill
 
 
-@app.get("/dashboard")
-def dashboard(authorization: str = Header(...)):
-    user_payload = functions.verify_token(token=authorization, token_type="access")
-    if not user_payload:
-        raise HTTPException(status_code=401, detail="Invalid or expired access token")
-    return functions.get_dashboard_data(user_name=user_payload["username"])
-
-
 @app.patch("/subscriptions/{sub_id}/action")
-def update_subscription_action(
-    sub_id: int,
-    payload: ActionUpdate,
-    authorization: str = Header(...),
-):
-    user_payload = functions.verify_token(token=authorization, token_type="access")
-    if not user_payload:
-        raise HTTPException(status_code=401, detail="Invalid or expired access token")
-    result = functions.set_subscription_action(
-        user_name=user_payload["username"],
-        sub_id=sub_id,
-        action=payload.action,
-    )
+def update_subscription_action(sub_id: int, payload: ActionUpdate, user: str = Depends(current_user)):
+    result = functions.set_subscription_action(user_name=user, sub_id=sub_id, action=payload.action)
     if result is None:
         raise HTTPException(status_code=404, detail="Subscription not found")
     if result == "invalid_action":
@@ -149,38 +155,23 @@ def update_subscription_action(
     return result
 
 
-class SmsAlertUpdate(BaseModel):
-    phone: str | None = None
-    enabled: bool | None = None
-    email: str | None = None
-    email_enabled: bool | None = None
-    min_hike_amount: float | None = None
-
-
 @app.delete("/subscriptions/{sub_id}")
-def remove_subscription(sub_id: int, authorization: str = Header(...)):
-    user_payload = functions.verify_token(token=authorization, token_type="access")
-    if not user_payload:
-        raise HTTPException(status_code=401, detail="Invalid or expired access token")
-    deleted = functions.delete_subscription(user_name=user_payload["username"], sub_id=sub_id)
-    if not deleted:
+def remove_subscription(sub_id: int, user: str = Depends(current_user)):
+    if not functions.delete_subscription(user_name=user, sub_id=sub_id):
         raise HTTPException(status_code=404, detail="Subscription not found")
     return {"message": "Subscription deleted", "id": sub_id}
 
 
+# ---------- Dashboard & alerts ----------
+
+@app.get("/dashboard")
+def dashboard(user: str = Depends(current_user)):
+    return functions.get_dashboard_data(user_name=user)
+
+
 @app.patch("/alerts/sms")
-def configure_sms_alert(payload: SmsAlertUpdate, authorization: str = Header(...)):
-    user_payload = functions.verify_token(token=authorization, token_type="access")
-    if not user_payload:
-        raise HTTPException(status_code=401, detail="Invalid or expired access token")
-    result = functions.update_sms_alert(
-        user_name=user_payload["username"],
-        phone=payload.phone,
-        enabled=payload.enabled,
-        email=payload.email,
-        email_enabled=payload.email_enabled,
-        min_hike_amount=payload.min_hike_amount,
-    )
+def configure_sms_alert(payload: SmsAlertUpdate, user: str = Depends(current_user)):
+    result = functions.update_sms_alert(user_name=user, **payload.model_dump())
     if result == "invalid_amount":
         raise HTTPException(status_code=400, detail="min_hike_amount must be non-negative")
     return result

@@ -317,35 +317,37 @@ def add_subscription(
         promo_days_left = None
 
     session = Session(engine)
-    sub = Subscription(
-        user_name=user_name,
-        name=clean_name,
-        category=(category or "Subscription").strip(),
-        payment_method=(payment_method or "UPI AutoPay").strip(),
-        promo_price=promo_price,
-        standard_price=standard_price,
-        promo_days_left=promo_days_left,
-        promo_ends_on=end_date,
-        status="Active",
-        created_at=datetime.combine(start_date, datetime.min.time()),
-    )
-    session.add(sub)
-    session.commit()
-    result = {
-        "id": sub.id,
-        "user_name": sub.user_name,
-        "name": sub.name,
-        "category": sub.category,
-        "payment_method": sub.payment_method,
-        "started_on": sub.created_at.date().isoformat() if sub.created_at else None,
-        "promo_price": sub.promo_price,
-        "standard_price": sub.standard_price,
-        "promo_days_left": _compute_promo_days_left(sub),
-        "promo_ends_on": sub.promo_ends_on.isoformat() if sub.promo_ends_on else None,
-        "status": sub.status,
-    }
-    session.close()
-    return result
+    try:
+        sub = Subscription(
+            user_name=user_name,
+            name=clean_name,
+            category=(category or "").strip() or "Subscription",
+            payment_method=(payment_method or "").strip() or "UPI AutoPay",
+            promo_price=promo_price,
+            standard_price=standard_price,
+            promo_days_left=promo_days_left,
+            promo_ends_on=end_date,
+            status="Active",
+            created_at=datetime.combine(start_date, datetime.min.time()),
+        )
+        session.add(sub)
+        session.commit()
+        return {
+            "id": sub.id,
+            "user_name": sub.user_name,
+            "name": sub.name,
+            "category": sub.category,
+            "payment_method": sub.payment_method,
+            "started_on": sub.created_at.date().isoformat() if sub.created_at else None,
+            "promo_price": sub.promo_price,
+            "standard_price": sub.standard_price,
+            "promo_days_left": _compute_promo_days_left(sub),
+            "promo_ends_on": sub.promo_ends_on.isoformat() if sub.promo_ends_on else None,
+            "status": sub.status,
+        }
+    finally:
+        session.close()
+
 
 def add_bill(user_name: str, sub_id: int, billing_month: str, items: list[dict]):
     session = Session(engine)
