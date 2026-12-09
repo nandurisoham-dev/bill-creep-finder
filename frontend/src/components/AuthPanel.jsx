@@ -78,7 +78,7 @@ export default function AuthPanel({ callApi, onLogin }) {
             <input
               type="text"
               required
-              placeholder="hemanth"
+              placeholder=""
               value={username}
               onChange={(e) => setUsername(e.target.value)}
             />
@@ -89,7 +89,7 @@ export default function AuthPanel({ callApi, onLogin }) {
             <input
               type="password"
               required
-              placeholder="••••••••"
+              placeholder=""
               value={password}
               onChange={(e) => setPassword(e.target.value)}
             />
