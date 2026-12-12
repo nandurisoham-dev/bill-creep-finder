@@ -1,0 +1,26 @@
+services:
+  api:
+    build: .
+    container_name: bill-creep-finder-api
+    ports:
+      - "8001:8001"
+    environment:
+      DATABASE_URL: sqlite:////app/data/bill_creep_finder.db
+      SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
+      AGENT_API_KEY: ${AGENT_API_KEY:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
+      LLM_MODEL: ${LLM_MODEL:-gemini-2.5-flash}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+      AGENT_TICK_SECONDS: ${AGENT_TICK_SECONDS:-300}
+    volumes:
+      - bill_creep_data:/app/data
+    restart: unless-stopped
+
+volumes:
+  bill_creep_data:
