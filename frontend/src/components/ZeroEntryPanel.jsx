@@ -1,0 +1,73 @@
+export default function ZeroEntryPanel({ channels, statusInfo, onNotify }) {
+  async function handleCopyAlias() {
+    if (!channels?.forwarding_alias) return;
+    try {
+      await navigator.clipboard.writeText(channels.forwarding_alias);
+      onNotify?.("Billing email forwarding alias copied");
+    } catch {
+      onNotify?.(channels.forwarding_alias);
+    }
+  }
+
+  return (
+    <section className="panel-card glass-surface">
+      <div className="panel-head">
+        <div>
+          <h2>One-Time Setup &amp; Email Sources</h2>
+          <p className="panel-sub">Passive agent ingestion—no manual bill entry required</p>
+        </div>
+        <span className="count-tag">{statusInfo?.events_ingested ?? 0} invoices</span>
+      </div>
+
+      {channels?.forwarding_alias && (
+        <div className="sub-card">
+          <div className="sub-card__top">
+            <div>
+              <strong>Selected Billing Email Forwarding Alias</strong>
+              <p className="sub-tip">{channels.forwarding_alias}</p>
+            </div>
+            <button type="button" className="btn-ghost" onClick={handleCopyAlias}>
+              Copy
+            </button>
+          </div>
+          <p className="sub-tip">
+            Forward receipts from selected billers here once. Each new invoice is diffed against your prior invoice and raw email text is discarded immediately.
+          </p>
+        </div>
+      )}
+
+      <div className="sub-list">
+        <div className="sub-card">
+          <div className="sub-card__top">
+            <strong>v1 Source: Selected Billing Emails</strong>
+            <span className="meta-pill">Active</span>
+          </div>
+          <p className="sub-tip">
+            Only emails from your selected billing senders or forwarding rule are inspected—never your personal inbox.
+          </p>
+        </div>
+
+        <div className="sub-card">
+          <div className="sub-card__top">
+            <strong>UPI AutoPay &amp; Payment-App Connectors</strong>
+            <span className="meta-pill meta-pill--muted">Planned · Pending Access</span>
+          </div>
+          <p className="sub-tip">
+            Direct UPI mandate and payment-app sync will activate once confirmed integration access is available.
+          </p>
+        </div>
+
+        {Array.isArray(channels?.privacy_guarantees) && channels.privacy_guarantees.length > 0 && (
+          <div className="sub-card">
+            <strong>Privacy &amp; Data Boundaries</strong>
+            <ul className="field-group">
+              {channels.privacy_guarantees.map((item, idx) => (
+                <li key={idx}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
