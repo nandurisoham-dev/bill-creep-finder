@@ -1,29 +1,38 @@
 import { useCallback, useEffect, useState } from "react";
 import "./App.css";
 import AuthPanel from "./components/AuthPanel";
+import ZeroEntryPanel from "./components/ZeroEntryPanel";
 import SubscriptionSection from "./components/SubscriptionSection";
-import BillsAndAlerts from "./components/BillsAndAlerts";
+import AgentControlsPanel from "./components/AgentControlsPanel";
+import AgentActionsAndLogs from "./components/AgentActionsAndLogs";
 
 const API_URL = (import.meta.env.VITE_API_URL || "http://localhost:8001").replace(/\/$/, "");
 
-const EMPTY_DASH = {
+const EMPTY_OVERVIEW = {
   top_creep_score: 0,
   total_monthly_spend: 0,
   total_annualized_leak: 0,
+  agent: {
+    actions_by_status: {},
+    annualized_savings_secured: 0,
+  },
   subscriptions: [],
-  monthly_history: [],
-  suggestions: [],
 };
 
 export default function App() {
   const [tokens, setTokens] = useState(null);
   const [user, setUser] = useState("");
-  const [dash, setDash] = useState(EMPTY_DASH);
-  const [selectedSub, setSelectedSub] = useState(null);
+  const [overview, setOverview] = useState(EMPTY_OVERVIEW);
+  const [statusInfo, setStatusInfo] = useState(null);
+  const [channels, setChannels] = useState(null);
+  const [actions, setActions] = useState([]);
+  const [outbox, setOutbox] = useState([]);
+  const [audit, setAudit] = useState([]);
+  const [busyAgent, setBusyAgent] = useState(false);
   const [toast, setToast] = useState("");
 
-  function notify(text) {
-    setToast(text);
+  function notify(msg) {
+    setToast(msg);
   }
 
   useEffect(() => {
@@ -35,8 +44,12 @@ export default function App() {
   const logout = useCallback(() => {
     setTokens(null);
     setUser("");
-    setDash(EMPTY_DASH);
-    setSelectedSub(null);
+    setOverview(EMPTY_OVERVIEW);
+    setStatusInfo(null);
+    setChannels(null);
+    setActions([]);
+    setOutbox([]);
+    setAudit([]);
   }, []);
 
   const callApi = useCallback(
@@ -79,11 +92,23 @@ export default function App() {
     [tokens, logout]
   );
 
-  const refreshDash = useCallback(
+  const refreshAll = useCallback(
     async (tokenOverride) => {
       try {
-        const data = await callApi("/dashboard", { tokenOverride });
-        setDash(data);
+        const [ov, st, ch, acts, box, aud] = await Promise.all([
+          callApi("/subscriptions/overview", { tokenOverride }),
+          callApi("/agent/status", { tokenOverride }),
+          callApi("/agent/ingestion-channels", { tokenOverride }),
+          callApi("/agent/actions", { tokenOverride }),
+          callApi("/agent/outbox?limit=30", { tokenOverride }),
+          callApi("/agent/audit?limit=40", { tokenOverride }),
+        ]);
+        setOverview(ov);
+        setStatusInfo(st);
+        setChannels(ch);
+        setActions(acts);
+        setOutbox(box);
+        setAudit(aud);
       } catch (err) {
         notify(err.message);
       }
@@ -94,7 +119,20 @@ export default function App() {
   async function handleLogin(username, newTokens) {
     setUser(username);
     setTokens(newTokens);
-    await refreshDash(newTokens);
+    await refreshAll(newTokens);
+  }
+
+  async function handleRunAgent(endpoint, label) {
+    setBusyAgent(true);
+    try {
+      await callApi(endpoint, { method: "POST" });
+      notify(`${label} completed`);
+      await refreshAll();
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setBusyAgent(false);
+    }
   }
 
   return (
@@ -119,13 +157,33 @@ export default function App() {
             <div className="brand-group">
               <div className="brand-monogram">BC</div>
               <div>
-                <h1 className="header-title">Bill Creep Finder</h1>
-                <p className="header-subtitle">Subscription &amp; bill hike tracker</p>
+                <h1 className="header-title">Bill Creep Finder Agent</h1>
+                <p className="header-subtitle">
+                  Autonomous India Bill-Change Investigator · Mode:{" "}
+                  <strong>{statusInfo?.settings?.autonomy_mode || "auto_draft"}</strong> · Radar:{" "}
+                  {statusInfo?.settings?.radar_opt_in ? "Opted In" : "Off"}
+                </p>
               </div>
             </div>
             <div className="header-actions">
               <span className="user-badge">@{user}</span>
-              <button type="button" className="btn-ghost" onClick={() => refreshDash()}>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busyAgent}
+                onClick={() => handleRunAgent("/agent/simulate-cycle", "Autonomous invoice investigation")}
+              >
+                {busyAgent ? "Agent Running..." : "Simulate Incoming Bills"}
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={busyAgent}
+                onClick={() => handleRunAgent("/agent/tick", "Autonomous agent tick")}
+              >
+                Run Agent Loop
+              </button>
+              <button type="button" className="btn-ghost" onClick={() => refreshAll()}>
                 Refresh
               </button>
               <button type="button" className="btn-ghost btn-ghost--danger" onClick={logout}>
@@ -136,66 +194,54 @@ export default function App() {
 
           <section className="kpi-grid">
             <div className="kpi-card glass-surface">
-              <div className="kpi-label">Monthly Spend</div>
-              <div className="kpi-value">₹{dash.total_monthly_spend}</div>
-              <div className="kpi-caption">Active subscriptions</div>
+              <div className="kpi-label">Monthly Recurring Total</div>
+              <div className="kpi-value">₹{overview.total_monthly_spend}</div>
+              <div className="kpi-caption">Tracked from selected billing emails</div>
             </div>
 
             <div className="kpi-card kpi-card--leak glass-surface">
-              <div className="kpi-label">Annualized Leak</div>
-              <div className="kpi-value tone-warn">₹{dash.total_annualized_leak}</div>
-              <div className="kpi-caption">Projected 12-month creep</div>
+              <div className="kpi-label">Yearly Cost of Hikes</div>
+              <div className="kpi-value tone-warn">₹{overview.total_annualized_leak}</div>
+              <div className="kpi-caption">Annualized impact of detected price increases</div>
             </div>
 
             <div className="kpi-card glass-surface">
-              <div className="kpi-label">Top Creep Score</div>
-              <div className="kpi-value">
-                {dash.top_creep_score}
-                <small>/100</small>
-              </div>
-              <div className="meter-track">
-                <div
-                  className="meter-fill tone-warn"
-                  style={{ width: `${Math.min(100, dash.top_creep_score)}%` }}
-                />
+              <div className="kpi-label">Price-Change Radar</div>
+              <div className="kpi-value">{statusInfo?.radar_cohort_signals ?? 0}</div>
+              <div className="kpi-caption">
+                Cohort signals · Worker ticks: {statusInfo?.worker?.ticks ?? 0}
               </div>
             </div>
           </section>
 
-          {dash.suggestions.length > 0 && (
-            <section className="signals-box glass-surface">
-              <div className="panel-head">
-                <h2>Suggestions</h2>
-              </div>
-              <div className="signals-list">
-                {dash.suggestions.map((s, i) => (
-                  <div key={i} className="signal-chip">
-                    <span className="signal-beacon" />
-                    <span>{s}</span>
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
-
           <main className="workspace-grid">
             <div className="side-column">
+              <ZeroEntryPanel
+                channels={channels}
+                statusInfo={statusInfo}
+                onNotify={notify}
+              />
               <SubscriptionSection
-                subscriptions={dash.subscriptions}
+                subscriptions={overview.subscriptions}
                 callApi={callApi}
-                onRefresh={() => refreshDash()}
-                onSelectForBill={(sub) => setSelectedSub(sub)}
+                onRefresh={() => refreshAll()}
                 onNotify={notify}
               />
             </div>
 
             <aside className="side-column">
-              <BillsAndAlerts
-                selectedSub={selectedSub}
-                onClearSelectedSub={() => setSelectedSub(null)}
-                monthlyHistory={dash.monthly_history}
+              <AgentControlsPanel
+                settings={statusInfo?.settings}
                 callApi={callApi}
-                onRefresh={() => refreshDash()}
+                onRefresh={() => refreshAll()}
+                onNotify={notify}
+              />
+              <AgentActionsAndLogs
+                actions={actions}
+                outbox={outbox}
+                audit={audit}
+                callApi={callApi}
+                onRefresh={() => refreshAll()}
                 onNotify={notify}
               />
             </aside>
