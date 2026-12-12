@@ -1,608 +1,1262 @@
-from datetime import date, datetime, timedelta, timezone
-from email.message import EmailMessage
+from __future__ import annotations
+
+import hashlib
 import json
 import os
+import re
 import smtplib
-from urllib import parse, request
+import threading
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from pathlib import Path
+from typing import Any
+
 import jwt
 from argon2 import PasswordHasher
-from argon2.exceptions import VerifyMismatchError
-from dotenv import load_dotenv
-from sqlalchemy import Boolean, Column, Date, DateTime, Float, ForeignKey, Integer, String, create_engine
-from sqlalchemy.orm import Session, declarative_base
+from argon2.exceptions import InvalidHashError, VerifyMismatchError
+from sqlalchemy import (
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    create_engine,
+    inspect,
+    text,
+)
+from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
-load_dotenv()
+DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "bill_creep_finder.db"
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_DB_PATH}")
 
-ACCESS_TOKEN_EXPIRY = 15
-REFRESH_TOKEN_EXPIRY = 7 * 24 * 60
-SECRET_KEY = os.getenv("SECRET_KEY") or "dev-only-secret-key"
-ALGORITHM = "HS256"
+SECRET_KEY = os.getenv("SECRET_KEY", "change-me-in-production")
+JWT_ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
+REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "14"))
 
-SMTP_HOST = os.getenv("SMTP_HOST", "")
-SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
-SMTP_USER = os.getenv("SMTP_USER", "")
-SMTP_PASS = os.getenv("SMTP_PASS", "")
-SMTP_FROM = os.getenv("SMTP_FROM") or SMTP_USER
+PROTECTED_DEFAULT_CATEGORIES = {"broadband", "utilities", "utility", "insurance", "rent", "healthcare"}
+AUTONOMY_MODES = {"observe_only", "auto_draft", "auto_escalate_isolated"}
 
-SMS_PROVIDER = (os.getenv("SMS_PROVIDER") or "").strip().lower()
-TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
-TWILIO_AUTH_TOKEN = os.getenv("TWILIO_AUTH_TOKEN", "")
-TWILIO_FROM_NUMBER = os.getenv("TWILIO_FROM_NUMBER", "")
-FAST2SMS_API_KEY = os.getenv("FAST2SMS_API_KEY", "")
+MERCHANT_CATEGORY_HINTS = {
+    "netflix": "streaming",
+    "hotstar": "streaming",
+    "jiocinema": "streaming",
+    "prime video": "streaming",
+    "youtube": "streaming",
+    "spotify": "music",
+    "apple music": "music",
+    "jiosaavn": "music",
+    "icloud": "cloud",
+    "google one": "cloud",
+    "dropbox": "cloud",
+    "notion": "productivity",
+    "figma": "productivity",
+    "chatgpt": "ai_dev",
+    "claude": "ai_dev",
+    "github": "ai_dev",
+    "airtel": "broadband",
+    "jio": "broadband",
+    "act fibernet": "broadband",
+}
 
 ph = PasswordHasher()
-
-DEFAULT_DB_PATH = "/app/data/bill_creep.db" if os.path.isdir("/app/data") or os.name != "nt" else os.path.join(os.path.dirname(os.path.abspath(__file__)), "app", "data", "bill_creep.db")
-DB_PATH = os.getenv("DB_PATH") or DEFAULT_DB_PATH
-os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-DATABASE_URL = os.getenv("DATABASE_URL") or f"sqlite:///{DB_PATH}"
-engine = create_engine(
-    DATABASE_URL,
-    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
-)
-
 Base = declarative_base()
 
+connect_args = {"check_same_thread": False, "timeout": 30} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args, future=True)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False, future=True)
 
-class Users(Base):
+_DB_WRITE_LOCK = threading.RLock()
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso_z(dt: datetime | None) -> str | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class User(Base):
     __tablename__ = "users"
 
-    user_id = Column(Integer, primary_key=True)
-    user_name = Column(String, unique=True)
-    password = Column(String)
-    user_role = Column(String, default="user")
+    id = Column(Integer, primary_key=True, index=True)
+    user_name = Column(String(120), unique=True, nullable=False, index=True)
+    password_hash = Column(String(255), nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+
+
+class AgentPolicy(Base):
+    __tablename__ = "agent_policies"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), unique=True, nullable=False, index=True)
+    autonomy_mode = Column(String(40), nullable=False, default="auto_draft")
+    radar_opt_in = Column(Boolean, nullable=False, default=True)
+    auto_draft_disputes = Column(Boolean, nullable=False, default=True)
+    hike_min_pct = Column(Float, nullable=False, default=1.0)
+    refund_hike_pct = Column(Float, nullable=False, default=15.0)
+    selected_senders_json = Column(Text, nullable=False, default="[]")
+    protected_categories_json = Column(Text, nullable=False, default=json.dumps(sorted(PROTECTED_DEFAULT_CATEGORIES)))
+    contact_email = Column(String(255), nullable=True)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
 class Subscription(Base):
     __tablename__ = "subscriptions"
 
-    id = Column(Integer, primary_key=True)
-    user_name = Column(String)
-    name = Column(String)
-    category = Column(String, default="Subscription")
-    payment_method = Column(String, default="UPI AutoPay")
-    promo_price = Column(Float, nullable=True)
-    standard_price = Column(Float, nullable=True)
-    promo_days_left = Column(Integer, nullable=True)
-    promo_ends_on = Column(Date, nullable=True)
-    status = Column(String, default="Active")
-    created_at = Column(DateTime, default=datetime.now)
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(140), nullable=False, index=True)
+    category = Column(String(80), nullable=False, default="subscription")
+    payment_method = Column(String(80), nullable=False, default="Selected Billing Email")
+    billing_cycle = Column(String(32), nullable=False, default="monthly")
+    current_amount = Column(Float, nullable=False, default=0.0)
+    previous_amount = Column(Float, nullable=True)
+    baseline_amount = Column(Float, nullable=True)
+    charge_count = Column(Integer, nullable=False, default=1)
+    change_type = Column(String(60), nullable=False, default="Initial Baseline")
+    change_evidence = Column(Text, nullable=False, default="First invoice captured from selected billing email.")
+    sender_domain = Column(String(140), nullable=True)
+    status = Column(String(40), nullable=False, default="Active")
+    agent_paused = Column(Boolean, nullable=False, default=False)
+    last_billed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
-class Bill(Base):
-    __tablename__ = "bills"
+class IngestedSignal(Base):
+    __tablename__ = "ingested_signals"
 
-    id = Column(Integer, primary_key=True)
-    subscription_id = Column(Integer, ForeignKey("subscriptions.id"))
-    billing_month = Column(String)
-    total_amount = Column(Float)
-    created_at = Column(DateTime, default=datetime.now)
-
-
-class BillItem(Base):
-    __tablename__ = "bill_items"
-
-    id = Column(Integer, primary_key=True)
-    bill_id = Column(Integer, ForeignKey("bills.id"))
-    label = Column(String)
-    amount = Column(Float)
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    fingerprint = Column(String(128), unique=True, nullable=False, index=True)
+    source = Column(String(60), nullable=False, default="selected_billing_email")
+    sender_domain = Column(String(140), nullable=True)
+    merchant = Column(String(140), nullable=True)
+    amount = Column(Float, nullable=True)
+    currency = Column(String(16), nullable=False, default="INR")
+    raw_persisted = Column(Boolean, nullable=False, default=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
-class SmsAlert(Base):
-    __tablename__ = "sms_alerts"
+class RadarSignal(Base):
+    __tablename__ = "radar_signals"
 
-    id = Column(Integer, primary_key=True)
-    user_name = Column(String, unique=True)
-    phone = Column(String, default="")
-    enabled = Column(Boolean, default=False)
-    email = Column(String, default="")
-    email_enabled = Column(Boolean, default=False)
-    min_hike_amount = Column(Float, default=50.0)
-
-
-Base.metadata.create_all(engine)
+    id = Column(Integer, primary_key=True, index=True)
+    cohort_hash = Column(String(64), nullable=False, index=True)
+    merchant_key = Column(String(120), nullable=False, index=True)
+    billing_cycle = Column(String(32), nullable=False, default="monthly")
+    pct_hike = Column(Float, nullable=False)
+    change_type = Column(String(60), nullable=False)
+    observed_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
-def _clamp_score(val: float) -> int:
-    return max(0, min(100, round(val)))
+class AgentAction(Base):
+    __tablename__ = "agent_actions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    subscription_id = Column(Integer, ForeignKey("subscriptions.id", ondelete="SET NULL"), nullable=True, index=True)
+    service_name = Column(String(140), nullable=False)
+    trigger_type = Column(String(60), nullable=False)
+    action_type = Column(String(60), nullable=False)
+    execution_status = Column(String(40), nullable=False)
+    estimated_savings = Column(Float, nullable=False, default=0.0)
+    reason = Column(Text, nullable=False)
+    evidence_summary = Column(Text, nullable=True)
+    reasoning_trace_json = Column(Text, nullable=False, default="[]")
+    draft_message = Column(Text, nullable=True)
+    next_steps_json = Column(Text, nullable=False, default="[]")
+    previous_sub_status = Column(String(40), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
-def _compute_promo_days_left(sub: Subscription) -> int | None:
-    today = datetime.now(timezone.utc).date()
-    if sub.promo_ends_on is not None:
-        return max(0, (sub.promo_ends_on - today).days)
-    return sub.promo_days_left
+class OutboxMessage(Base):
+    __tablename__ = "outbox_messages"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    action_id = Column(Integer, ForeignKey("agent_actions.id", ondelete="SET NULL"), nullable=True, index=True)
+    channel = Column(String(32), nullable=False, default="dispute_draft")
+    recipient = Column(String(255), nullable=True)
+    subject = Column(String(255), nullable=False)
+    body = Column(Text, nullable=False)
+    status = Column(String(32), nullable=False, default="Draft_Ready")
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
-def send_hike_email(
-    to_email: str,
-    sub_name: str,
-    billing_month: str,
-    previous_amount: float,
-    new_amount: float,
-    hike: float,
-):
-    if not (SMTP_HOST and SMTP_USER and SMTP_PASS and to_email):
-        return False
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
 
-    msg = EmailMessage()
-    msg["Subject"] = f"Bill Creep Alert: {sub_name} increased by Rs.{hike:.2f}"
-    msg["From"] = SMTP_FROM
-    msg["To"] = to_email
-    msg.set_content(
-        f"Hi,\n\n"
-        f"Your bill for '{sub_name}' ({billing_month or 'current cycle'}) increased.\n"
-        f"Previous bill: Rs.{previous_amount:.2f}\n"
-        f"New bill: Rs.{new_amount:.2f}\n"
-        f"Hike: Rs.{hike:.2f}\n"
-    )
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    subscription_id = Column(Integer, ForeignKey("subscriptions.id", ondelete="SET NULL"), nullable=True, index=True)
+    event_type = Column(String(80), nullable=False, index=True)
+    detail = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
+
+def init_db() -> None:
+    if DATABASE_URL.startswith("sqlite"):
+        db_file = DATABASE_URL.replace("sqlite:///", "", 1)
+        if db_file and not db_file.startswith(":memory:"):
+            Path(db_file).parent.mkdir(parents=True, exist_ok=True)
+    Base.metadata.create_all(bind=engine)
+    if DATABASE_URL.startswith("sqlite"):
+        with engine.begin() as conn:
+            conn.execute(text("PRAGMA journal_mode=WAL"))
+            conn.execute(text("PRAGMA busy_timeout=15000"))
+            inspector = inspect(conn)
+            tables = set(inspector.get_table_names())
+            if "agent_policies" in tables:
+                cols = {c["name"] for c in inspector.get_columns("agent_policies")}
+                if "autonomy_mode" not in cols:
+                    conn.execute(text("ALTER TABLE agent_policies ADD COLUMN autonomy_mode VARCHAR(40) DEFAULT 'auto_draft'"))
+            if "agent_actions" in tables:
+                cols = {c["name"] for c in inspector.get_columns("agent_actions")}
+                if "reasoning_trace_json" not in cols:
+                    conn.execute(text("ALTER TABLE agent_actions ADD COLUMN reasoning_trace_json TEXT DEFAULT '[]'"))
+
+
+def check_db_health() -> bool:
     try:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=10) as server:
-            server.starttls()
-            server.login(SMTP_USER, SMTP_PASS)
-            server.send_message(msg)
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
         return True
     except Exception:
         return False
 
 
-def send_hike_sms(
-    to_phone: str,
-    sub_name: str,
-    previous_amount: float,
-    new_amount: float,
-    hike: float,
-):
-    clean_phone = (to_phone or "").strip()
-    if not clean_phone or not SMS_PROVIDER:
+def hash_password(password: str) -> str:
+    return ph.hash(password)
+
+
+def verify_password(plain_password: str, password_hash: str) -> bool:
+    try:
+        return ph.verify(password_hash, plain_password)
+    except (VerifyMismatchError, InvalidHashError, Exception):
         return False
 
-    text = (
-        f"Bill Creep Alert: {sub_name} rose from Rs.{previous_amount:.2f} "
-        f"to Rs.{new_amount:.2f} (+Rs.{hike:.2f})."
+
+def _create_token(subject: str, token_type: str, expires_delta: timedelta) -> str:
+    now = utc_now()
+    payload = {
+        "sub": subject,
+        "type": token_type,
+        "iat": int(now.timestamp()),
+        "exp": int((now + expires_delta).timestamp()),
+    }
+    return jwt.encode(payload, SECRET_KEY, algorithm=JWT_ALGORITHM)
+
+
+def create_access_token(user_name: str) -> str:
+    return _create_token(user_name, "access", timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
+
+
+def create_refresh_token(user_name: str) -> str:
+    return _create_token(user_name, "refresh", timedelta(days=REFRESH_TOKEN_EXPIRE_DAYS))
+
+
+def decode_token(token: str, expected_type: str) -> str | None:
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[JWT_ALGORITHM])
+        if payload.get("type") != expected_type:
+            return None
+        sub = payload.get("sub")
+        return str(sub) if sub else None
+    except jwt.PyJWTError:
+        return None
+
+
+def get_or_create_policy(db: Session, user_id: int) -> AgentPolicy:
+    policy = db.query(AgentPolicy).filter(AgentPolicy.user_id == user_id).first()
+    if not policy:
+        policy = AgentPolicy(user_id=user_id, autonomy_mode="auto_draft", updated_at=utc_now())
+        db.add(policy)
+        db.flush()
+    return policy
+
+
+def policy_to_dict(policy: AgentPolicy) -> dict[str, Any]:
+    try:
+        protected = json.loads(policy.protected_categories_json or "[]")
+    except Exception:
+        protected = sorted(PROTECTED_DEFAULT_CATEGORIES)
+    try:
+        senders = json.loads(policy.selected_senders_json or "[]")
+    except Exception:
+        senders = []
+    mode = policy.autonomy_mode if policy.autonomy_mode in AUTONOMY_MODES else "auto_draft"
+    return {
+        "autonomy_mode": mode,
+        "radar_opt_in": bool(policy.radar_opt_in),
+        "auto_draft_disputes": bool(policy.auto_draft_disputes),
+        "hike_min_pct": float(policy.hike_min_pct),
+        "refund_hike_pct": float(policy.refund_hike_pct),
+        "selected_senders": senders,
+        "protected_categories": protected,
+        "contact_email": policy.contact_email,
+        "updated_at": iso_z(policy.updated_at),
+    }
+
+
+def build_forwarding_alias(user_id: int) -> str:
+    digest = hashlib.sha256(f"bill-creep-finder:{user_id}".encode("utf-8")).hexdigest()[:12]
+    return f"bills+{digest}@creepfinder.in"
+
+
+def _infer_category(merchant: str, explicit_category: str | None = None) -> str:
+    if explicit_category and explicit_category.strip().lower() != "subscription":
+        return explicit_category.strip().lower()
+    lower = merchant.lower()
+    for key, cat in MERCHANT_CATEGORY_HINTS.items():
+        if key in lower:
+            return cat
+    return "subscription"
+
+
+def _get_server_llm_key() -> str:
+    return (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
+
+
+def _ai_extract_invoice(
+    *,
+    subject: str | None,
+    raw_text: str | None,
+    merchant_hint: str | None,
+    amount_hint: float | None,
+) -> dict[str, Any] | None:
+    key = _get_server_llm_key()
+    if not key:
+        return None
+
+    base_url = os.getenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
+    model = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+    prompt_blob = "\n".join(
+        x
+        for x in [
+            f"Subject: {subject}" if subject else "",
+            f"Merchant hint: {merchant_hint}" if merchant_hint else "",
+            f"Amount hint: {amount_hint}" if amount_hint is not None else "",
+            f"Invoice snippet: {(raw_text or '')[:1500]}",
+        ]
+        if x
     )
 
-    try:
-        if SMS_PROVIDER == "twilio":
-            if not (TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_FROM_NUMBER):
-                return False
-            url = f"https://api.twilio.com/2010-04-01/Accounts/{TWILIO_ACCOUNT_SID}/Messages.json"
-            body = parse.urlencode({
-                "To": clean_phone,
-                "From": TWILIO_FROM_NUMBER,
-                "Body": text,
-            }).encode("utf-8")
-            req = request.Request(url, data=body, method="POST")
-            auth_mgr = request.HTTPPasswordMgrWithDefaultRealm()
-            auth_mgr.add_password(None, url, TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
-            opener = request.build_opener(request.HTTPBasicAuthHandler(auth_mgr))
-            with opener.open(req, timeout=10) as resp:
-                return 200 <= resp.status < 300
-
-        if SMS_PROVIDER == "fast2sms":
-            if not FAST2SMS_API_KEY:
-                return False
-            digits_only = clean_phone.lstrip("+")
-            if digits_only.startswith("91") and len(digits_only) == 12:
-                digits_only = digits_only[2:]
-            url = "https://www.fast2sms.com/dev/bulkV2"
-            payload = json.dumps({
-                "route": "q",
-                "message": text,
-                "language": "english",
-                "flash": 0,
-                "numbers": digits_only,
-            }).encode("utf-8")
-            req = request.Request(
-                url,
-                data=payload,
-                headers={
-                    "authorization": FAST2SMS_API_KEY,
-                    "Content-Type": "application/json",
-                },
-                method="POST",
-            )
-            with request.urlopen(req, timeout=10) as resp:
-                return 200 <= resp.status < 300
-
-        return False
-    except Exception:
-        return False
-
-
-def create_token(username: str, token_type: str, user_role: str = "user"):
-    expiry = ACCESS_TOKEN_EXPIRY if token_type == "access" else REFRESH_TOKEN_EXPIRY
     payload = {
-        "username": username,
-        "token_type": token_type,
-        "user_role": user_role,
-        "exp": datetime.now(timezone.utc) + timedelta(minutes=expiry),
-    }
-    return jwt.encode(payload=payload, key=SECRET_KEY, algorithm=ALGORITHM)
-
-
-def verify_token(token: str, token_type: str):
-    if not token:
-        return False
-    clean_token = token.replace("Bearer ", "").strip()
-    try:
-        payload = jwt.decode(jwt=clean_token, key=SECRET_KEY, algorithms=[ALGORITHM])
-    except Exception:
-        return False
-    if payload.get("token_type") == token_type:
-        return payload
-    return False
-
-
-def register_user(user_name: str, password: str, user_role: str = "user"):
-    clean_username = (user_name or "").strip().lower()
-    if not clean_username or not password:
-        return False
-    session = Session(engine)
-    existing = session.query(Users).filter_by(user_name=clean_username).first()
-    if existing is not None:
-        session.close()
-        return False
-    session.add(Users(user_name=clean_username, password=ph.hash(password), user_role=user_role))
-    session.commit()
-    session.close()
-    return True
-
-
-def verify_login(username: str, password: str):
-    clean_username = (username or "").strip().lower()
-    session = Session(engine)
-    user = session.query(Users).filter_by(user_name=clean_username).first()
-    if user is None:
-        session.close()
-        return False
-    try:
-        ph.verify(user.password, password)
-    except VerifyMismatchError:
-        session.close()
-        return False
-    role = user.user_role if user.user_role else "user"
-    session.close()
-    return {
-        "access_token": create_token(username=clean_username, token_type="access", user_role=role),
-        "refresh_token": create_token(username=clean_username, token_type="refresh", user_role=role),
+        "model": model,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Extract Indian billing invoice fields as JSON with keys: "
+                    "merchant (string), amount (number or null), currency (string, default INR), "
+                    "billing_cycle (monthly|yearly|quarterly|weekly), change_driver "
+                    "(Base Tariff Hike|Promo Discount Expired|GST / Tax Surcharge|Add-on Fee Creep|Standard Renewal), "
+                    "evidence_note (short factual reason string)."
+                ),
+            },
+            {"role": "user", "content": prompt_blob},
+        ],
     }
 
-
-def refresh_tokens(refresh_token: str):
-    payload = verify_token(token=refresh_token, token_type="refresh")
-    if not payload:
-        return False
-    username = payload.get("username")
-    role = payload.get("user_role", "user")
-    return {
-        "access_token": create_token(username=username, token_type="access", user_role=role),
-        "refresh_token": create_token(username=username, token_type="refresh", user_role=role),
-    }
-
-
-def add_subscription(
-    user_name: str,
-    name: str,
-    category: str = "Subscription",
-    payment_method: str = "UPI AutoPay",
-    promo_price: float | None = None,
-    standard_price: float | None = None,
-    promo_days: int | None = None,
-    started_on: date | None = None,
-    promo_ends_on: date | None = None,
-):
-    clean_name = (name or "").strip()
-    if not clean_name:
-        return None
-    if promo_price is not None and promo_price < 0:
-        return "invalid_amount"
-    if standard_price is not None and standard_price < 0:
-        return "invalid_amount"
-    if promo_days is not None and promo_days < 0:
-        return "invalid_amount"
-
-    today = datetime.now(timezone.utc).date()
-    start_date = started_on or today
-
-    if promo_ends_on is not None:
-        end_date = promo_ends_on
-        promo_days_left = max(0, (end_date - today).days)
-    elif promo_days is not None:
-        end_date = start_date + timedelta(days=int(promo_days))
-        promo_days_left = max(0, (end_date - today).days)
-    else:
-        end_date = None
-        promo_days_left = None
-
-    session = Session(engine)
+    req = urllib.request.Request(
+        f"{base_url}/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {key}",
+        },
+        method="POST",
+    )
     try:
-        sub = Subscription(
-            user_name=user_name,
-            name=clean_name,
-            category=(category or "").strip() or "Subscription",
-            payment_method=(payment_method or "").strip() or "UPI AutoPay",
-            promo_price=promo_price,
-            standard_price=standard_price,
-            promo_days_left=promo_days_left,
-            promo_ends_on=end_date,
-            status="Active",
-            created_at=datetime.combine(start_date, datetime.min.time()),
-        )
-        session.add(sub)
-        session.commit()
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        content = data["choices"][0]["message"]["content"]
+        parsed = json.loads(content)
+        merchant = str(parsed.get("merchant") or "").strip()
+        if not merchant:
+            return None
+        amt = parsed.get("amount")
         return {
-            "id": sub.id,
-            "user_name": sub.user_name,
-            "name": sub.name,
-            "category": sub.category,
-            "payment_method": sub.payment_method,
-            "started_on": sub.created_at.date().isoformat() if sub.created_at else None,
-            "promo_price": sub.promo_price,
-            "standard_price": sub.standard_price,
-            "promo_days_left": _compute_promo_days_left(sub),
-            "promo_ends_on": sub.promo_ends_on.isoformat() if sub.promo_ends_on else None,
-            "status": sub.status,
+            "merchant": merchant,
+            "amount": float(amt) if amt is not None else amount_hint,
+            "currency": str(parsed.get("currency") or "INR").upper(),
+            "billing_cycle": str(parsed.get("billing_cycle") or "monthly").lower(),
+            "change_driver": str(parsed.get("change_driver") or "Standard Renewal"),
+            "evidence_note": str(parsed.get("evidence_note") or "").strip(),
+            "category": _infer_category(merchant),
+            "parsed_with": "server_llm",
         }
-    finally:
-        session.close()
-
-
-def add_bill(user_name: str, sub_id: int, billing_month: str, items: list[dict]):
-    session = Session(engine)
-    sub = session.query(Subscription).filter_by(id=sub_id, user_name=user_name).first()
-    if sub is None:
-        session.close()
+    except (urllib.error.URLError, TimeoutError, KeyError, ValueError, TypeError):
         return None
-    if not items:
-        session.close()
-        return "empty_items"
-    for item in items:
-        if float(item["amount"]) < 0:
-            session.close()
-            return "invalid_amount"
 
-    prior_bills = (
-        session.query(Bill)
-        .filter_by(subscription_id=sub.id)
-        .order_by(Bill.id.desc())
+
+def parse_invoice_metadata(
+    *,
+    subject: str | None = None,
+    raw_text: str | None = None,
+    merchant: str | None = None,
+    amount: float | None = None,
+    currency: str | None = "INR",
+    billing_cycle: str | None = "monthly",
+) -> dict[str, Any]:
+    if subject or raw_text:
+        ai_result = _ai_extract_invoice(
+            subject=subject,
+            raw_text=raw_text,
+            merchant_hint=merchant,
+            amount_hint=amount,
+        )
+        if ai_result:
+            return ai_result
+
+    combined = " ".join(part for part in [merchant or "", subject or "", raw_text or ""] if part).strip()
+
+    resolved_merchant = (merchant or "").strip()
+    if not resolved_merchant and combined:
+        match = re.search(
+            r"\b(?:for|from|at|to)\s+([A-Za-z0-9][A-Za-z0-9 ._-]{1,35})",
+            combined,
+            re.IGNORECASE,
+        )
+        if match:
+            candidate = re.split(
+                r"\b(?:subscription|invoice|receipt|renewal|plan|via|on|dated|inr|rs)\b",
+                match.group(1),
+                flags=re.IGNORECASE,
+            )[0].strip(" .,-")
+            if candidate:
+                resolved_merchant = candidate.title()
+        if not resolved_merchant:
+            stop = {"rs", "inr", "invoice", "receipt", "paid", "alert", "tax", "gst", "renewal", "subscription", "monthly"}
+            words = [w for w in re.findall(r"[A-Za-z0-9.+-]+", combined) if w.lower() not in stop and not w.replace(".", "").isdigit()]
+            resolved_merchant = " ".join(words[:2]).title() if words else "Unknown Biller"
+
+    resolved_amount = amount
+    if resolved_amount is None and combined:
+        amt_match = re.search(r"(?:₹|rs\.?|inr)\s*([0-9]+(?:\.[0-9]{1,2})?)", combined, re.IGNORECASE)
+        if not amt_match:
+            amt_match = re.search(r"\b([0-9]+(?:\.[0-9]{1,2})?)\s*(?:inr|rs)\b", combined, re.IGNORECASE)
+        if amt_match:
+            resolved_amount = float(amt_match.group(1))
+
+    lower_blob = combined.lower()
+    resolved_cycle = (billing_cycle or "monthly").strip().lower()
+    if any(k in lower_blob for k in ("annual", "yearly", "per year", "/yr", "365 days")):
+        resolved_cycle = "yearly"
+    elif any(k in lower_blob for k in ("weekly", "per week", "/wk", "7 days")):
+        resolved_cycle = "weekly"
+    elif any(k in lower_blob for k in ("quarterly", "3 months")):
+        resolved_cycle = "quarterly"
+
+    change_driver = "Standard Renewal"
+    evidence_note = ""
+    if any(k in lower_blob for k in ("promo", "introductory", "offer ended", "discount expired", "trial ended")):
+        change_driver = "Promo Discount Expired"
+        evidence_note = "Invoice indicates promotional or introductory discount period ended."
+    elif any(k in lower_blob for k in ("gst", "tax", "cess", "surcharge", "convenience fee")):
+        change_driver = "GST / Tax Surcharge"
+        evidence_note = "Invoice references updated GST, tax, or surcharge component."
+    elif any(k in lower_blob for k in ("add-on", "extra screen", "storage upgrade", "seat")):
+        change_driver = "Add-on Fee Creep"
+        evidence_note = "Invoice includes an add-on or capacity tier charge."
+    elif any(k in lower_blob for k in ("price revision", "tariff", "new price", "revised", "hike", "increase")):
+        change_driver = "Base Tariff Hike"
+        evidence_note = "Invoice reflects a revised base subscription tariff."
+
+    return {
+        "merchant": resolved_merchant,
+        "amount": resolved_amount,
+        "currency": (currency or "INR").upper(),
+        "billing_cycle": resolved_cycle,
+        "change_driver": change_driver,
+        "evidence_note": evidence_note,
+        "category": _infer_category(resolved_merchant),
+        "parsed_with": "heuristic",
+    }
+
+
+def _monthly_equivalent(amount: float, billing_cycle: str) -> float:
+    amt = float(amount or 0.0)
+    cycle = (billing_cycle or "monthly").lower()
+    if cycle == "yearly":
+        return amt / 12.0
+    if cycle == "quarterly":
+        return amt / 3.0
+    if cycle == "weekly":
+        return amt * (52.0 / 12.0)
+    return amt
+
+
+def _try_dispatch_smtp(recipient: str | None, subject: str, body: str) -> tuple[bool, str]:
+    host = os.getenv("SMTP_HOST", "").strip()
+    sender = os.getenv("SMTP_FROM", "").strip()
+    if not host or not sender or not recipient:
+        return False, "SMTP not configured; kept in Outbox as Draft_Ready"
+    port = int(os.getenv("SMTP_PORT", "587"))
+    user = os.getenv("SMTP_USER", "").strip()
+    password = os.getenv("SMTP_PASS", "").strip()
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["To"] = recipient
+    msg["Subject"] = subject
+    msg.set_content(body)
+    try:
+        with smtplib.SMTP(host, port, timeout=8) as server:
+            server.starttls()
+            if user and password:
+                server.login(user, password)
+            server.send_message(msg)
+        return True, f"Dispatched via SMTP to {recipient}"
+    except Exception as exc:
+        return False, f"SMTP dispatch fallback ({exc}); stored in Outbox"
+
+
+def _record_radar_signal_if_opted_in(
+    db: Session,
+    user_id: int,
+    policy: AgentPolicy,
+    *,
+    merchant: str,
+    billing_cycle: str,
+    pct_hike: float,
+    change_type: str,
+    now: datetime,
+) -> None:
+    if not policy.radar_opt_in or pct_hike <= 0:
+        return
+    merchant_key = merchant.strip().lower()
+    cohort_hash = hashlib.sha256(f"radar:{user_id}:{merchant_key}:{now.strftime('%Y-%m')}".encode()).hexdigest()
+    existing = db.query(RadarSignal).filter(RadarSignal.cohort_hash == cohort_hash).first()
+    if existing:
+        existing.pct_hike = pct_hike
+        existing.change_type = change_type
+        existing.observed_at = now
+        return
+    db.add(
+        RadarSignal(
+            cohort_hash=cohort_hash,
+            merchant_key=merchant_key,
+            billing_cycle=billing_cycle,
+            pct_hike=pct_hike,
+            change_type=change_type,
+            observed_at=now,
+        )
+    )
+
+
+def get_radar_verdict(db: Session, sub: Subscription, policy: AgentPolicy) -> dict[str, Any]:
+    if not policy.radar_opt_in:
+        return {
+            "enabled": False,
+            "scope": "Radar Opt-Out",
+            "peer_count": 0,
+            "median_hike_pct": 0.0,
+            "summary": "Opt in to Price-Change Radar to compare this bill against anonymized Indian cohorts.",
+        }
+
+    hike_pct = 0.0
+    if sub.previous_amount and sub.previous_amount > 0 and sub.current_amount > sub.previous_amount:
+        hike_pct = round(((float(sub.current_amount) - float(sub.previous_amount)) / float(sub.previous_amount)) * 100.0, 2)
+
+    if hike_pct <= 0:
+        return {
+            "enabled": True,
+            "scope": "Stable Bill",
+            "peer_count": 0,
+            "median_hike_pct": 0.0,
+            "summary": "No price increase detected on the latest billing email.",
+        }
+
+    cutoff = utc_now() - timedelta(days=90)
+    peers = (
+        db.query(RadarSignal)
+        .filter(
+            RadarSignal.merchant_key == sub.name.strip().lower(),
+            RadarSignal.observed_at >= cutoff,
+        )
         .all()
     )
-    previous_amount = float(prior_bills[0].total_amount) if prior_bills else None
+    matching_peers = [p for p in peers if abs(float(p.pct_hike) - hike_pct) <= 5.0]
+    peer_count = len(matching_peers)
+    median_pct = round(sum(float(p.pct_hike) for p in matching_peers) / peer_count, 1) if peer_count else hike_pct
 
-    total_amount = round(sum(float(item["amount"]) for item in items), 2)
-    bill = Bill(
-        subscription_id=sub.id,
-        billing_month=(billing_month or "").strip(),
-        total_amount=total_amount,
-    )
-    session.add(bill)
-    session.flush()
-
-    saved_items = []
-    for item in items:
-        row = BillItem(
-            bill_id=bill.id,
-            label=(item["label"] or "Charge").strip(),
-            amount=round(float(item["amount"]), 2),
-        )
-        session.add(row)
-        saved_items.append({"label": row.label, "amount": row.amount})
-
-    hike = round(total_amount - previous_amount, 2) if previous_amount is not None else 0.0
-    alert = session.query(SmsAlert).filter_by(user_name=user_name).first()
-
-    session.commit()
-    if alert and previous_amount is not None:
-        threshold = float(alert.min_hike_amount if alert.min_hike_amount is not None else 50.0)
-        if hike >= threshold:
-            if alert.email_enabled and alert.email:
-                send_hike_email(
-                    to_email=alert.email,
-                    sub_name=sub.name,
-                    billing_month=bill.billing_month,
-                    previous_amount=previous_amount,
-                    new_amount=total_amount,
-                    hike=hike,
-                )
-            if alert.enabled and alert.phone:
-                send_hike_sms(
-                    to_phone=alert.phone,
-                    sub_name=sub.name,
-                    previous_amount=previous_amount,
-                    new_amount=total_amount,
-                    hike=hike,
-                )
-
-    result = {
-        "id": bill.id,
-        "subscription_id": bill.subscription_id,
-        "billing_month": bill.billing_month,
-        "total_amount": bill.total_amount,
-        "items": saved_items,
+    if peer_count >= 2:
+        return {
+            "enabled": True,
+            "scope": "Cohort-Wide Hike",
+            "peer_count": peer_count,
+            "median_hike_pct": median_pct,
+            "summary": f"Affecting other customers: {peer_count} opted-in accounts saw a ~{median_pct}% hike on {sub.name}.",
+        }
+    return {
+        "enabled": True,
+        "scope": "Isolated Hike",
+        "peer_count": peer_count,
+        "median_hike_pct": median_pct,
+        "summary": f"Isolated to your account so far ({sub.change_type}) — no widespread cohort hike recorded.",
     }
-    session.close()
-    return result
 
 
-def analyze_subscription(sub: Subscription, bills: list[Bill]) -> dict:
-    ordered_bills = sorted(bills, key=lambda b: (b.billing_month or "", b.id))
-    latest_bill = ordered_bills[-1].total_amount if ordered_bills else (sub.standard_price or sub.promo_price or 0.0)
-    previous_bill = ordered_bills[-2].total_amount if len(ordered_bills) >= 2 else (sub.promo_price or latest_bill)
+def _upsert_bill_from_invoice(
+    db: Session,
+    user_id: int,
+    policy: AgentPolicy,
+    *,
+    merchant: str,
+    amount: float | None,
+    billing_cycle: str,
+    change_driver: str,
+    evidence_note: str,
+    sender_domain: str | None,
+    category: str | None,
+    now: datetime,
+) -> tuple[Subscription, str]:
+    sub = (
+        db.query(Subscription)
+        .filter(Subscription.user_id == user_id, Subscription.name.ilike(merchant))
+        .first()
+    )
+    resolved_cat = _infer_category(merchant, category)
+    if not sub:
+        amt = float(amount if amount is not None else 0.0)
+        sub = Subscription(
+            user_id=user_id,
+            name=merchant,
+            category=resolved_cat,
+            payment_method="Selected Billing Email",
+            billing_cycle=billing_cycle,
+            current_amount=amt,
+            previous_amount=None,
+            baseline_amount=amt if amt > 0 else None,
+            charge_count=1,
+            change_type="Initial Baseline",
+            change_evidence=evidence_note or f"Baseline invoice recorded at ₹{amt:.2f}/{billing_cycle}.",
+            sender_domain=sender_domain,
+            status="Active",
+            agent_paused=False,
+            last_billed_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(sub)
+        db.flush()
+        return sub, "created"
 
-    monthly_delta = round(latest_bill - previous_bill, 2)
-    pct_hike = round(((latest_bill - previous_bill) / previous_bill) * 100, 1) if previous_bill > 0 else 0.0
+    amt = float(amount if amount is not None else sub.current_amount)
+    prev = float(sub.current_amount or 0.0)
+    if amt > 0 and prev > 0 and abs(amt - prev) > 1e-6:
+        sub.previous_amount = prev
+        delta = round(amt - prev, 2)
+        pct = round((delta / prev) * 100.0, 2)
+        if delta > 0:
+            resolved_driver = change_driver if change_driver != "Standard Renewal" else "Unannounced Rate Hike"
+            sub.change_type = resolved_driver
+            detail_reason = f" {evidence_note}" if evidence_note else ""
+            sub.change_evidence = (
+                f"Invoice jumped from ₹{prev:.2f} to ₹{amt:.2f} (+₹{delta:.2f} / +{pct}%).{detail_reason}"
+            )
+            _record_radar_signal_if_opted_in(
+                db,
+                user_id,
+                policy,
+                merchant=sub.name,
+                billing_cycle=billing_cycle or sub.billing_cycle,
+                pct_hike=pct,
+                change_type=resolved_driver,
+                now=now,
+            )
+        else:
+            sub.change_type = "Price Reduction"
+            sub.change_evidence = f"Invoice decreased from ₹{prev:.2f} to ₹{amt:.2f} (-₹{abs(delta):.2f})."
+    else:
+        sub.change_type = "Unchanged Renewal"
+        sub.change_evidence = f"Matched prior invoice amount of ₹{amt:.2f}/{billing_cycle or sub.billing_cycle}."
 
-    promo_gap = 0.0
-    if sub.promo_price is not None and sub.standard_price is not None and sub.standard_price > sub.promo_price:
-        promo_gap = round(sub.standard_price - sub.promo_price, 2)
+    if amt > 0:
+        if sub.baseline_amount is None:
+            sub.baseline_amount = amt
+        sub.current_amount = amt
+    sub.charge_count = int(sub.charge_count or 0) + 1
+    sub.billing_cycle = billing_cycle or sub.billing_cycle
+    if sender_domain:
+        sub.sender_domain = sender_domain
+    if resolved_cat != "subscription":
+        sub.category = resolved_cat
+    if sub.status == "Cancelled":
+        sub.status = "Active"
+    sub.last_billed_at = now
+    sub.updated_at = now
+    return sub, "updated"
 
-    days_remaining = _compute_promo_days_left(sub)
-    raw_leak = max(monthly_delta, 0.0) + promo_gap
-    annualized_leak = round(raw_leak * 12, 2) if sub.status == "Active" else 0.0
+
+def run_autonomous_cycle(db: Session, user_id: int) -> dict[str, Any]:
+    with _DB_WRITE_LOCK:
+        now = utc_now()
+        policy = get_or_create_policy(db, user_id)
+        mode = policy.autonomy_mode if policy.autonomy_mode in AUTONOMY_MODES else "auto_draft"
+        try:
+            protected_cats = {c.strip().lower() for c in json.loads(policy.protected_categories_json or "[]")}
+        except Exception:
+            protected_cats = set(PROTECTED_DEFAULT_CATEGORIES)
+
+        subs = db.query(Subscription).filter(Subscription.user_id == user_id).order_by(Subscription.id.asc()).all()
+        active_subs = [s for s in subs if s.status not in {"Cancelled"}]
+
+        findings: list[dict[str, Any]] = []
+        created_actions: list[dict[str, Any]] = []
+
+        for sub in active_subs:
+            if sub.agent_paused:
+                continue
+
+            is_protected = (sub.category or "").strip().lower() in protected_cats
+            hike_pct = 0.0
+            hike_delta = 0.0
+            if sub.previous_amount and sub.previous_amount > 0 and sub.current_amount > sub.previous_amount:
+                hike_delta = float(sub.current_amount) - float(sub.previous_amount)
+                hike_pct = round((hike_delta / float(sub.previous_amount)) * 100.0, 2)
+
+            if hike_delta <= 0 or hike_pct < float(policy.hike_min_pct) or is_protected:
+                continue
+
+            annual_hike_cost = round(_monthly_equivalent(hike_delta, sub.billing_cycle) * 12.0, 2)
+            radar = get_radar_verdict(db, sub, policy)
+            is_isolated = radar["scope"] == "Isolated Hike"
+            desired_action = "refund_and_downgrade" if hike_pct >= float(policy.refund_hike_pct) else "dispute_hike"
+
+            trace = [
+                f"1. OBSERVE: Parsed {sub.name} billing email ({sub.sender_domain or 'selected source'}) & discarded raw email text.",
+                f"2. DIFF: Prior ₹{sub.previous_amount:.2f} -> New ₹{sub.current_amount:.2f} (+₹{hike_delta:.2f} / +{hike_pct}%, ₹{annual_hike_cost:.2f}/yr). Driver: {sub.change_type}.",
+                f"3. RADAR: {radar['scope']} ({radar['summary']})",
+            ]
+
+            reason = (
+                f"{sub.name} increased by {hike_pct}% (+₹{hike_delta:.2f}/{sub.billing_cycle}, "
+                f"₹{annual_hike_cost:.2f}/yr). Driver: {sub.change_type}. Radar: {radar['scope']}."
+            )
+
+            findings.append(
+                {
+                    "subscription_id": sub.id,
+                    "service_name": sub.name,
+                    "hike_pct": hike_pct,
+                    "annual_hike_cost": annual_hike_cost,
+                    "radar_scope": radar["scope"],
+                    "reason": reason,
+                }
+            )
+
+            existing = (
+                db.query(AgentAction)
+                .filter(
+                    AgentAction.user_id == user_id,
+                    AgentAction.subscription_id == sub.id,
+                    AgentAction.trigger_type == "bill_creep_hike",
+                    AgentAction.execution_status.in_(["Draft_Ready", "Flagged", "Escalated"]),
+                )
+                .first()
+            )
+            if existing:
+                continue
+
+            recipient = policy.contact_email or f"billing@{sub.sender_domain or 'merchant.com'}"
+            subject_line = f"Bill Creep Dispute — {sub.name} (+₹{hike_delta:.2f} / +{hike_pct}%)"
+            draft_msg = (
+                f"Subject: Billing Increase Inquiry — {sub.name} (₹{sub.previous_amount:.2f} to ₹{sub.current_amount:.2f})\n\n"
+                f"Hi {sub.name} Billing Support,\n"
+                f"My latest {sub.billing_cycle} invoice increased from ₹{sub.previous_amount:.2f} to ₹{sub.current_amount:.2f} "
+                f"(+₹{hike_delta:.2f} / +{hike_pct}%, adding ₹{annual_hike_cost:.2f}/year).\n"
+                f"Detected cause: {sub.change_type}. {sub.change_evidence}\n"
+                f"Please clarify why this increase was applied and restore my prior rate or confirm downgrade options."
+            )
+
+            if mode == "observe_only":
+                exec_status = "Flagged"
+                outbox_status = None
+                trace.append("4. ACT (Observe-Only Policy): Flagged hike without modifying status or drafting outreach.")
+            elif mode == "auto_escalate_isolated" and is_isolated:
+                sent_ok, smtp_note = _try_dispatch_smtp(recipient, subject_line, draft_msg)
+                exec_status = "Escalated" if sent_ok else "Draft_Ready"
+                outbox_status = "Sent" if sent_ok else "Draft_Ready"
+                trace.append(f"4. ACT (Auto-Escalate Isolated Hike): {smtp_note}.")
+            else:
+                if policy.auto_draft_disputes:
+                    exec_status = "Draft_Ready"
+                    outbox_status = "Draft_Ready"
+                    trace.append(f"4. ACT (Auto-Draft Policy): Prepared dispute draft in Outbox for {recipient}.")
+                else:
+                    exec_status = "Flagged"
+                    outbox_status = None
+                    trace.append("4. ACT (Flag Policy): Flagged hike for manual review.")
+
+            steps = [
+                f"Verify invoice evidence: {sub.change_evidence}",
+                f"Radar verdict ({radar['scope']}): {radar['summary']}",
+                f"Review or send the prepared dispute email to {recipient}.",
+            ]
+
+            prev_status = sub.status
+            if mode != "observe_only":
+                sub.status = "Hike_Detected"
+                sub.updated_at = now
+
+            action_row = AgentAction(
+                user_id=user_id,
+                subscription_id=sub.id,
+                service_name=sub.name,
+                trigger_type="bill_creep_hike",
+                action_type=desired_action,
+                execution_status=exec_status,
+                estimated_savings=annual_hike_cost,
+                reason=reason,
+                evidence_summary=sub.change_evidence,
+                reasoning_trace_json=json.dumps(trace),
+                draft_message=draft_msg,
+                next_steps_json=json.dumps(steps),
+                previous_sub_status=prev_status,
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(action_row)
+            db.flush()
+
+            if outbox_status:
+                db.add(
+                    OutboxMessage(
+                        user_id=user_id,
+                        action_id=action_row.id,
+                        channel="dispute_draft",
+                        recipient=recipient,
+                        subject=subject_line,
+                        body=draft_msg,
+                        status=outbox_status,
+                        created_at=now,
+                    )
+                )
+
+            db.add(
+                AuditLog(
+                    user_id=user_id,
+                    subscription_id=sub.id,
+                    event_type="AGENT_REASONING_COMPLETED",
+                    detail=" | ".join(trace),
+                    created_at=now,
+                )
+            )
+            created_actions.append(action_to_dict(action_row))
+
+        db.commit()
+        return {
+            "autonomy_mode": mode,
+            "evaluated_bills": len(active_subs),
+            "findings": findings,
+            "actions": created_actions,
+        }
+
+
+def ingest_billing_email(
+    db: Session,
+    user_id: int,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    with _DB_WRITE_LOCK:
+        now = utc_now()
+        policy = get_or_create_policy(db, user_id)
+        try:
+            allowed_senders = {s.strip().lower() for s in json.loads(policy.selected_senders_json or "[]") if s.strip()}
+        except Exception:
+            allowed_senders = set()
+
+        sender = (payload.get("sender") or "").strip().lower()
+        sender_domain = sender.split("@")[-1] if "@" in sender else (sender or None)
+        if allowed_senders and sender and sender not in allowed_senders and (sender_domain not in allowed_senders):
+            db.add(
+                AuditLog(
+                    user_id=user_id,
+                    subscription_id=None,
+                    event_type="UNSELECTED_SENDER_SKIPPED",
+                    detail=f"Ignored email from '{sender}' (not in user's selected billing email sources).",
+                    created_at=now,
+                )
+            )
+            db.commit()
+            return {"accepted": False, "reason": "Sender not in selected billing sources", "raw_persisted": False}
+
+        parsed = parse_invoice_metadata(
+            subject=payload.get("subject"),
+            raw_text=payload.get("raw_text"),
+            merchant=payload.get("merchant"),
+            amount=payload.get("amount"),
+            currency=payload.get("currency") or "INR",
+            billing_cycle=payload.get("billing_cycle") or "monthly",
+        )
+
+        fp = hashlib.sha256(
+            f"email:{user_id}:{parsed['merchant']}:{parsed['amount']}:{(payload.get('subject') or '')[:40]}:{now.strftime('%Y-%m-%d-%H-%M')}".encode()
+        ).hexdigest()
+        if db.query(IngestedSignal).filter(IngestedSignal.fingerprint == fp).first():
+            return {"accepted": True, "deduplicated": True, "raw_persisted": False}
+
+        db.add(
+            IngestedSignal(
+                user_id=user_id,
+                fingerprint=fp,
+                source="selected_billing_email",
+                sender_domain=sender_domain,
+                merchant=parsed["merchant"],
+                amount=parsed["amount"],
+                currency=parsed["currency"],
+                raw_persisted=False,
+                created_at=now,
+            )
+        )
+
+        sub, mode = _upsert_bill_from_invoice(
+            db,
+            user_id,
+            policy,
+            merchant=parsed["merchant"],
+            amount=parsed["amount"],
+            billing_cycle=parsed["billing_cycle"],
+            change_driver=parsed["change_driver"],
+            evidence_note=parsed["evidence_note"],
+            sender_domain=sender_domain,
+            category=parsed["category"],
+            now=now,
+        )
+
+        db.add(
+            AuditLog(
+                user_id=user_id,
+                subscription_id=sub.id,
+                event_type="INVOICE_COMPARED_RAW_DISCARDED",
+                detail=(
+                    f"Compared {sub.name} ({parsed['currency']} {sub.current_amount}) via {parsed['parsed_with']}; "
+                    f"change='{sub.change_type}'. Raw email text discarded immediately."
+                ),
+                created_at=now,
+            )
+        )
+        db.commit()
+        cycle = run_autonomous_cycle(db, user_id)
+        return {
+            "accepted": True,
+            "extracted": parsed,
+            "subscription": sub_to_dict(sub, db=db, policy=policy),
+            "mode": mode,
+            "raw_persisted": False,
+            "cycle": cycle,
+        }
+
+
+def simulate_billing_investigation(db: Session, user_id: int) -> dict[str, Any]:
+    now = utc_now()
+    for idx in range(3):
+        ch = hashlib.sha256(f"seed-cohort-netflix-{idx}-{now.strftime('%Y-%m')}".encode()).hexdigest()
+        if not db.query(RadarSignal).filter(RadarSignal.cohort_hash == ch).first():
+            db.add(
+                RadarSignal(
+                    cohort_hash=ch,
+                    merchant_key="netflix",
+                    billing_cycle="monthly",
+                    pct_hike=30.06,
+                    change_type="Base Tariff Hike",
+                    observed_at=now - timedelta(days=2),
+                )
+            )
+    db.commit()
+
+    baselines = [
+        ("Netflix", "streaming", 499.0, "billing@netflix.com"),
+        ("Spotify", "music", 119.0, "receipts@spotify.com"),
+        ("Google One", "cloud", 130.0, "payments-noreply@google.com"),
+    ]
+    for name, cat, prev_amt, sender in baselines:
+        sub = db.query(Subscription).filter(Subscription.user_id == user_id, Subscription.name.ilike(name)).first()
+        if not sub:
+            db.add(
+                Subscription(
+                    user_id=user_id,
+                    name=name,
+                    category=cat,
+                    payment_method="Selected Billing Email",
+                    billing_cycle="monthly",
+                    current_amount=prev_amt,
+                    previous_amount=None,
+                    baseline_amount=prev_amt,
+                    charge_count=1,
+                    change_type="Initial Baseline",
+                    change_evidence=f"Prior billing email baseline at ₹{prev_amt:.2f}/monthly.",
+                    sender_domain=sender.split("@")[-1],
+                    status="Active",
+                    last_billed_at=now - timedelta(days=30),
+                    created_at=now - timedelta(days=30),
+                    updated_at=now - timedelta(days=30),
+                )
+            )
+    db.commit()
+
+    new_emails = [
+        {
+            "sender": "billing@netflix.com",
+            "subject": "Netflix Invoice — Tariff Revision",
+            "raw_text": "Your Netflix monthly plan tariff revised to INR 649.00 including GST.",
+            "merchant": "Netflix",
+            "amount": 649.0,
+            "billing_cycle": "monthly",
+        },
+        {
+            "sender": "receipts@spotify.com",
+            "subject": "Spotify Premium Receipt — Introductory Offer Ended",
+            "raw_text": "Your introductory promo offer ended. Billed INR 179.00 for Spotify Individual monthly.",
+            "merchant": "Spotify",
+            "amount": 179.0,
+            "billing_cycle": "monthly",
+        },
+        {
+            "sender": "payments-noreply@google.com",
+            "subject": "Google One Monthly Receipt",
+            "raw_text": "Thank you for your payment of INR 130.00 for Google One 100 GB.",
+            "merchant": "Google One",
+            "amount": 130.0,
+            "billing_cycle": "monthly",
+        },
+    ]
+
+    results = [ingest_billing_email(db, user_id, email) for email in new_emails]
+    cycle = run_autonomous_cycle(db, user_id)
+    return {"emails_processed": len(results), "cycle": cycle}
+
+
+def sub_to_dict(
+    sub: Subscription,
+    latest_action: AgentAction | None = None,
+    *,
+    db: Session | None = None,
+    policy: AgentPolicy | None = None,
+) -> dict[str, Any]:
+    hike_delta = 0.0
+    hike_pct = 0.0
+    if sub.previous_amount and sub.previous_amount > 0 and sub.current_amount > sub.previous_amount:
+        hike_delta = round(float(sub.current_amount) - float(sub.previous_amount), 2)
+        hike_pct = round((hike_delta / float(sub.previous_amount)) * 100.0, 2)
+
+    annual_hike_cost = (
+        round(_monthly_equivalent(hike_delta, sub.billing_cycle) * 12.0, 2)
+        if hike_delta > 0 and sub.status != "Cancelled"
+        else 0.0
+    )
+    annualized_spend = (
+        round(_monthly_equivalent(sub.current_amount, sub.billing_cycle) * 12.0, 2)
+        if sub.status != "Cancelled"
+        else 0.0
+    )
 
     creep_score = 0
-    if sub.status == "Active":
-        hike_component = max(0.0, pct_hike) * 1.2
-        promo_component = (
-            25.0
-            if (promo_gap > 0 and (days_remaining is None or days_remaining <= 30))
-            else (10.0 if promo_gap > 0 else 0.0)
-        )
-        creep_score = _clamp_score(hike_component + promo_component)
+    if hike_pct > 0:
+        creep_score = min(100, int(round(hike_pct * 2.2)) + (15 if sub.change_type == "Promo Discount Expired" else 10))
 
-    suggestion = "No major creep detected."
-    if sub.status == "Cancelled":
-        suggestion = "Cancelled — verify billing stops on next cycle."
-    elif sub.status == "Downgraded":
-        suggestion = "Downgraded — confirm lower tier reflects on next bill."
-    elif promo_gap > 0:
-        suggestion = f"Promo gap of Rs.{promo_gap:.2f}/mo vs standard price — consider downgrading or cancelling before renewal."
-    elif monthly_delta > 0:
-        suggestion = f"Billed Rs.{monthly_delta:.2f} higher than prior cycle ({pct_hike}% hike) — review add-ons."
+    radar = (
+        get_radar_verdict(db, sub, policy)
+        if (db is not None and policy is not None)
+        else {"enabled": True, "scope": "Unchecked", "peer_count": 0, "median_hike_pct": 0.0, "summary": ""}
+    )
 
     return {
         "id": sub.id,
         "name": sub.name,
         "category": sub.category,
         "payment_method": sub.payment_method,
-        "status": sub.status,
-        "promo_days_left": days_remaining,
-        "promo_ends_on": sub.promo_ends_on.isoformat() if sub.promo_ends_on else None,
-        "latest_bill": round(latest_bill, 2),
-        "previous_bill": round(previous_bill, 2),
-        "monthly_delta": monthly_delta,
-        "pct_hike": pct_hike,
-        "annualized_leak": annualized_leak,
+        "sender_domain": sub.sender_domain,
+        "billing_cycle": sub.billing_cycle,
+        "current_amount": round(float(sub.current_amount or 0.0), 2),
+        "previous_amount": round(float(sub.previous_amount), 2) if sub.previous_amount is not None else None,
+        "hike_delta": hike_delta,
+        "pct_hike": hike_pct,
+        "annual_hike_cost": annual_hike_cost,
+        "annualized_leak": annual_hike_cost,
+        "annualized_spend": annualized_spend,
+        "change_type": sub.change_type,
+        "change_evidence": sub.change_evidence,
+        "radar": radar,
         "creep_score": creep_score,
-        "suggestion": suggestion,
+        "status": sub.status,
+        "agent_paused": bool(sub.agent_paused),
+        "last_billed_at": iso_z(sub.last_billed_at),
+        "latest_action": action_to_dict(latest_action) if latest_action else None,
     }
 
 
-def set_subscription_action(user_name: str, sub_id: int, action: str):
-    valid_actions = {"Active", "Downgraded", "Cancelled"}
-    clean_action = (action or "").strip().capitalize()
-    if clean_action not in valid_actions:
-        return "invalid_action"
+def action_to_dict(act: AgentAction) -> dict[str, Any]:
+    try:
+        steps = json.loads(act.next_steps_json or "[]")
+    except Exception:
+        steps = []
+    try:
+        trace = json.loads(act.reasoning_trace_json or "[]")
+    except Exception:
+        trace = []
+    return {
+        "id": act.id,
+        "subscription_id": act.subscription_id,
+        "service_name": act.service_name,
+        "trigger_type": act.trigger_type,
+        "action_type": act.action_type,
+        "execution_status": act.execution_status,
+        "estimated_savings": round(float(act.estimated_savings or 0.0), 2),
+        "reason": act.reason,
+        "evidence_summary": act.evidence_summary,
+        "reasoning_trace": trace,
+        "draft_message": act.draft_message,
+        "next_steps": steps,
+        "created_at": iso_z(act.created_at),
+        "updated_at": iso_z(act.updated_at),
+    }
 
-    session = Session(engine)
-    sub = session.query(Subscription).filter_by(id=sub_id, user_name=user_name).first()
-    if sub is None:
-        session.close()
-        return None
 
-    sub.status = clean_action
-    bills = session.query(Bill).filter_by(subscription_id=sub.id).all()
-    session.commit()
-    analyzed = analyze_subscription(sub, bills)
-    session.close()
-    return analyzed
+def build_overview(db: Session, user_id: int) -> dict[str, Any]:
+    policy = get_or_create_policy(db, user_id)
+    subs = db.query(Subscription).filter(Subscription.user_id == user_id).order_by(Subscription.id.desc()).all()
+    actions = db.query(AgentAction).filter(AgentAction.user_id == user_id).order_by(AgentAction.id.desc()).all()
 
+    latest_by_sub: dict[int, AgentAction] = {}
+    for act in actions:
+        if act.subscription_id is not None and act.subscription_id not in latest_by_sub:
+            latest_by_sub[act.subscription_id] = act
 
-def get_dashboard_data(user_name: str) -> dict:
-    session = Session(engine)
-    subs = session.query(Subscription).filter_by(user_name=user_name).all()
-    all_bills = []
-    analyzed_subs = []
+    sub_items = [sub_to_dict(s, latest_by_sub.get(s.id), db=db, policy=policy) for s in subs]
+    active_items = [item for item in sub_items if item["status"] != "Cancelled"]
 
-    for sub in subs:
-        bills = session.query(Bill).filter_by(subscription_id=sub.id).all()
-        all_bills.extend(bills)
-        analyzed_subs.append(analyze_subscription(sub, bills))
+    total_monthly = round(
+        sum(_monthly_equivalent(item["current_amount"], item["billing_cycle"]) for item in active_items),
+        2,
+    )
+    total_annual_hike_cost = round(sum(item["annual_hike_cost"] for item in active_items), 2)
+    top_creep = max([item["creep_score"] for item in sub_items], default=0)
 
-    analyzed_subs.sort(key=lambda item: item["creep_score"], reverse=True)
-
-    total_monthly_spend = round(sum(s["latest_bill"] for s in analyzed_subs if s["status"] == "Active"), 2)
-    total_annualized_leak = round(sum(s["annualized_leak"] for s in analyzed_subs), 2)
-    top_creep_score = analyzed_subs[0]["creep_score"] if analyzed_subs else 0
-
-    by_month = {}
-    for bill in all_bills:
-        month_key = bill.billing_month or "Unknown"
-        by_month[month_key] = round(by_month.get(month_key, 0.0) + float(bill.total_amount or 0.0), 2)
-
-    monthly_history = [
-        {"month": m, "total_spend": amt, "creep_score": _clamp_score(amt / 25.0)}
-        for m, amt in sorted(by_month.items())
-    ]
-
-    suggestions = [s["suggestion"] for s in analyzed_subs if s["status"] == "Active"][:5]
-    session.close()
+    status_counts: dict[str, int] = {}
+    identified_hike_savings = 0.0
+    for act in actions:
+        status_counts[act.execution_status] = status_counts.get(act.execution_status, 0) + 1
+        if act.execution_status in {"Draft_Ready", "Flagged", "Escalated", "Resolved"}:
+            identified_hike_savings += float(act.estimated_savings or 0.0)
 
     return {
-        "top_creep_score": top_creep_score,
-        "total_monthly_spend": total_monthly_spend,
-        "total_annualized_leak": total_annualized_leak,
-        "subscriptions": analyzed_subs,
-        "monthly_history": monthly_history,
-        "suggestions": suggestions,
+        "top_creep_score": top_creep,
+        "total_monthly_spend": total_monthly,
+        "total_annualized_leak": total_annual_hike_cost,
+        "agent": {
+            "actions_by_status": status_counts,
+            "annualized_savings_secured": round(identified_hike_savings, 2),
+        },
+        "subscriptions": sub_items,
     }
 
 
-def delete_subscription(user_name: str, sub_id: int) -> bool:
-    session = Session(engine)
-    sub = session.query(Subscription).filter_by(id=sub_id, user_name=user_name).first()
-    if sub is None:
-        session.close()
-        return False
+def apply_action_override(db: Session, user_id: int, action_id: int, mode: str, note: str | None = None) -> dict[str, Any]:
+    with _DB_WRITE_LOCK:
+        act = db.query(AgentAction).filter(AgentAction.id == action_id, AgentAction.user_id == user_id).first()
+        if not act:
+            raise LookupError("Action not found")
 
-    bills = session.query(Bill).filter_by(subscription_id=sub.id).all()
-    for bill in bills:
-        session.query(BillItem).filter_by(bill_id=bill.id).delete()
-        session.delete(bill)
+        now = utc_now()
+        act.execution_status = "Resolved" if mode == "resolve" else "Dismissed"
+        act.updated_at = now
 
-    session.delete(sub)
-    session.commit()
-    session.close()
-    return True
+        sub = (
+            db.query(Subscription)
+            .filter(Subscription.id == act.subscription_id, Subscription.user_id == user_id)
+            .first()
+            if act.subscription_id
+            else None
+        )
+        if sub:
+            sub.status = "Active"
+            if mode == "pause":
+                sub.agent_paused = True
+            sub.updated_at = now
+
+        db.add(
+            AuditLog(
+                user_id=user_id,
+                subscription_id=sub.id if sub else None,
+                event_type=f"FINDING_{mode.upper()}",
+                detail=f"Marked finding #{act.id} ({act.service_name}) as '{mode}'. Note: {note or 'none'}",
+                created_at=now,
+            )
+        )
+        db.commit()
+        return action_to_dict(act)
 
 
-def update_sms_alert(
-    user_name: str,
-    phone: str | None = None,
-    enabled: bool | None = None,
-    email: str | None = None,
-    email_enabled: bool | None = None,
-    min_hike_amount: float | None = None,
-):
-    if min_hike_amount is not None and float(min_hike_amount) < 0:
-        return "invalid_amount"
+class BackgroundAgentWorker:
+    def __init__(self, interval_seconds: int = 300) -> None:
+        self.interval_seconds = interval_seconds
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.running = False
+        self.ticks = 0
+        self.last_tick_at: datetime | None = None
+        self.last_tick_users = 0
+        self.last_tick_error: str | None = None
 
-    session = Session(engine)
-    alert = session.query(SmsAlert).filter_by(user_name=user_name).first()
-    if alert is None:
-        alert = SmsAlert(user_name=user_name)
-        session.add(alert)
+    def run_once(self) -> None:
+        try:
+            with SessionLocal() as db:
+                user_ids = [row[0] for row in db.query(User.id).all()]
+                for uid in user_ids:
+                    run_autonomous_cycle(db, uid)
+            self.ticks += 1
+            self.last_tick_at = utc_now()
+            self.last_tick_users = len(user_ids)
+            self.last_tick_error = None
+        except Exception as exc:
+            self.ticks += 1
+            self.last_tick_at = utc_now()
+            self.last_tick_error = str(exc)
 
-    if phone is not None:
-        alert.phone = phone.strip()
-    if enabled is not None:
-        alert.enabled = bool(enabled)
-    if email is not None:
-        alert.email = email.strip()
-    if email_enabled is not None:
-        alert.email_enabled = bool(email_enabled)
-    if min_hike_amount is not None:
-        alert.min_hike_amount = float(min_hike_amount)
+    def _loop(self) -> None:
+        self.run_once()
+        while not self._stop_event.wait(self.interval_seconds):
+            self.run_once()
 
-    session.commit()
-    threshold = alert.min_hike_amount if alert.min_hike_amount is not None else 50.0
-    sms_status = "ON" if alert.enabled else "OFF"
-    email_status = "ON" if alert.email_enabled else "OFF"
-    preview = (
-        f"SMS ({sms_status}): {alert.phone or 'unconfigured'} | "
-        f"Email ({email_status}): {alert.email or 'unconfigured'} | "
-        f"Trigger: hike >= Rs.{threshold:.2f}"
-    )
-    data = {
-        "user_name": alert.user_name,
-        "phone": alert.phone,
-        "enabled": alert.enabled,
-        "email": alert.email,
-        "email_enabled": alert.email_enabled,
-        "min_hike_amount": threshold,
-        "preview": preview,
-    }
-    session.close()
-    return data
+    def start(self) -> None:
+        if self.running:
+            return
+        self._stop_event.clear()
+        self.running = True
+        self._thread = threading.Thread(target=self._loop, name="bill-creep-finder-worker", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self.running = False
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2)
+
+    def status_dict(self) -> dict[str, Any]:
+        return {
+            "running": self.running,
+            "ticks": self.ticks,
+            "last_tick_at": iso_z(self.last_tick_at),
+            "last_tick_users": self.last_tick_users,
+            "last_tick_error": self.last_tick_error,
+        }
+
+
+worker = BackgroundAgentWorker(interval_seconds=int(os.getenv("AGENT_TICK_SECONDS", "300")))
