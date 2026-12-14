@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 from contextlib import asynccontextmanager
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -32,18 +35,21 @@ from functions import (
     hash_password,
     ingest_billing_email,
     init_db,
+    is_valid_email,
     iso_z,
     lookup_historical_price_evidence,
     policy_to_dict,
     price_history_stats,
     run_autonomous_cycle,
+    seed_default_subscriptions_for_user,
     simulate_billing_investigation,
     sub_to_dict,
     utc_now,
-    verify_google_id_token,
     verify_password,
     worker,
 )
+
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 
 raw_origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
 allowed_origins = [o.strip() for o in raw_origins.split(",") if o.strip()]
@@ -94,17 +100,17 @@ def get_current_user(
 ) -> User:
     if not credentials or credentials.scheme.lower() != "bearer":
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
-    username = decode_token(credentials.credentials, "access")
-    if not username:
+    email = decode_token(credentials.credentials, "access")
+    if not email:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired access token")
-    user = db.query(User).filter(User.user_name == username).first()
+    user = db.query(User).filter(User.user_name == email).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
     return user
 
 
 class RegisterIn(BaseModel):
-    user_name: str = Field(min_length=2, max_length=120)
+    email: str = Field(min_length=5, max_length=120)
     password: str = Field(min_length=4, max_length=200)
 
 
@@ -112,8 +118,8 @@ class RefreshIn(BaseModel):
     refresh_token: str = Field(min_length=10)
 
 
-class GoogleAuthIn(BaseModel):
-    credential: str = Field(min_length=10)
+class GoogleLoginIn(BaseModel):
+    credential: str = Field(min_length=20, max_length=10000)
 
 
 class BillingEmailIn(BaseModel):
@@ -171,28 +177,46 @@ def merchant_price_history(merchant: str, _: User = Depends(get_current_user)):
 
 @app.post("/auth/register")
 def register(payload: RegisterIn, db: Session = Depends(get_db)):
-    clean_name = payload.user_name.strip().lower()
-    if db.query(User).filter(User.user_name == clean_name).first():
-        raise HTTPException(status_code=409, detail="Username already exists")
-    user = User(user_name=clean_name, password_hash=hash_password(payload.password), created_at=utc_now())
+    clean_email = payload.email.strip().lower()
+    if not is_valid_email(clean_email):
+        raise HTTPException(status_code=422, detail="Please enter a valid email address")
+    if db.query(User).filter(User.user_name == clean_email).first():
+        raise HTTPException(status_code=409, detail="An account with this email already exists")
+
+    user = User(user_name=clean_email, password_hash=hash_password(payload.password), created_at=utc_now())
     db.add(user)
     db.flush()
-    get_or_create_policy(db, user.id)
+    get_or_create_policy(db, user.id, default_email=clean_email)
+    seed_default_subscriptions_for_user(db, user.id)
     db.commit()
-    return {"message": "user registered successfully", "forwarding_alias": build_forwarding_alias(user.id)}
+    return {
+        "message": "user registered successfully",
+        "email": clean_email,
+        "forwarding_alias": build_forwarding_alias(user.id),
+    }
 
 
 @app.post("/auth/login")
 def login(
-    username: str = Body(...),
+    email: str | None = Body(default=None),
+    username: str | None = Body(default=None),
     password: str = Body(...),
     db: Session = Depends(get_db),
 ):
-    clean_name = username.strip().lower()
-    user = db.query(User).filter(User.user_name == clean_name).first()
+    raw_identifier = (email or username or "").strip().lower()
+    if not is_valid_email(raw_identifier):
+        raise HTTPException(status_code=422, detail="Please enter a valid email address")
+
+    user = db.query(User).filter(User.user_name == raw_identifier).first()
     if not user or not verify_password(password, user.password_hash):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
+
+    get_or_create_policy(db, user.id, default_email=user.user_name)
+    seed_default_subscriptions_for_user(db, user.id)
+    db.commit()
     return {
+        "email": user.user_name,
+        "user_name": user.user_name,
         "access_token": create_access_token(user.user_name),
         "refresh_token": create_refresh_token(user.user_name),
         "token_type": "bearer",
@@ -200,28 +224,56 @@ def login(
 
 
 @app.post("/auth/google")
-def auth_google(payload: GoogleAuthIn, db: Session = Depends(get_db)):
+def google_login(payload: GoogleLoginIn, db: Session = Depends(get_db)):
+    if not GOOGLE_CLIENT_ID:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Google sign-in is not configured")
+
     try:
-        google_user = verify_google_id_token(payload.credential)
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
-
-    clean_name = google_user["email"]
-    user = db.query(User).filter(User.user_name == clean_name).first()
-    if not user:
-        random_pw = f"google-oauth:{google_user['sub']}:{os.urandom(12).hex()}"
-        user = User(
-            user_name=clean_name,
-            password_hash=hash_password(random_pw),
-            created_at=utc_now(),
+        claims = google_id_token.verify_oauth2_token(
+            payload.credential,
+            google_requests.Request(),
+            GOOGLE_CLIENT_ID,
         )
-        db.add(user)
-        db.flush()
-        policy = get_or_create_policy(db, user.id)
-        policy.contact_email = clean_name
-        db.commit()
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Google sign-in token")
 
+    if claims.get("iss") not in {"accounts.google.com", "https://accounts.google.com"}:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid Google token issuer")
+
+    google_sub = str(claims.get("sub") or "").strip()
+    email = str(claims.get("email") or "").strip().lower()
+    if not google_sub or not email or claims.get("email_verified") is not True:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Google did not provide a verified email")
+
+    user = db.query(User).filter(User.google_sub == google_sub).first()
+    if not user:
+        user = db.query(User).filter(User.user_name == email).first()
+        if user:
+            is_authoritative_email = email.endswith("@gmail.com") or bool(claims.get("hd"))
+            if not is_authoritative_email:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Sign in to your existing account before linking Google",
+                )
+            if user.google_sub and user.google_sub != google_sub:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This account is linked to another Google account")
+            user.google_sub = google_sub
+        else:
+            user = User(
+                user_name=email,
+                password_hash=hash_password(secrets.token_urlsafe(32)),
+                google_sub=google_sub,
+                created_at=utc_now(),
+            )
+            db.add(user)
+            db.flush()
+
+    get_or_create_policy(db, user.id, default_email=email)
+    seed_default_subscriptions_for_user(db, user.id)
+    db.commit()
     return {
+        "email": user.user_name,
+        "user_name": user.user_name,
         "access_token": create_access_token(user.user_name),
         "refresh_token": create_refresh_token(user.user_name),
         "token_type": "bearer",
@@ -230,13 +282,15 @@ def auth_google(payload: GoogleAuthIn, db: Session = Depends(get_db)):
 
 @app.post("/auth/refresh")
 def refresh(payload: RefreshIn, db: Session = Depends(get_db)):
-    username = decode_token(payload.refresh_token, "refresh")
-    if not username:
+    email = decode_token(payload.refresh_token, "refresh")
+    if not email:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired refresh token")
-    user = db.query(User).filter(User.user_name == username).first()
+    user = db.query(User).filter(User.user_name == email).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
     return {
+        "email": user.user_name,
+        "user_name": user.user_name,
         "access_token": create_access_token(user.user_name),
         "refresh_token": create_refresh_token(user.user_name),
         "token_type": "bearer",
@@ -245,7 +299,7 @@ def refresh(payload: RefreshIn, db: Session = Depends(get_db)):
 
 @app.get("/agent/ingestion-channels")
 def ingestion_channels(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    policy = get_or_create_policy(db, current_user.id)
+    policy = get_or_create_policy(db, current_user.id, default_email=current_user.user_name)
     db.commit()
     return {
         "forwarding_alias": build_forwarding_alias(current_user.id),
@@ -291,7 +345,7 @@ def run_tick(
 
 @app.get("/agent/status")
 def agent_status(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    policy = get_or_create_policy(db, current_user.id)
+    policy = get_or_create_policy(db, current_user.id, default_email=current_user.user_name)
     db.commit()
     events_count = db.query(IngestedSignal).filter(IngestedSignal.user_id == current_user.id).count()
     radar_signals_count = db.query(RadarSignal).count()
@@ -325,7 +379,7 @@ def update_agent_settings(
 ):
     if payload.autonomy_mode not in AUTONOMY_MODES:
         raise HTTPException(status_code=400, detail="Invalid autonomy_mode")
-    policy = get_or_create_policy(db, current_user.id)
+    policy = get_or_create_policy(db, current_user.id, default_email=current_user.user_name)
     policy.autonomy_mode = payload.autonomy_mode
     policy.radar_opt_in = payload.radar_opt_in
     policy.auto_draft_disputes = payload.auto_draft_disputes

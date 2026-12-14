@@ -21,7 +21,7 @@ const EMPTY_OVERVIEW = {
 
 export default function App() {
   const [tokens, setTokens] = useState(null);
-  const [user, setUser] = useState("");
+  const [userEmail, setUserEmail] = useState("");
   const [overview, setOverview] = useState(EMPTY_OVERVIEW);
   const [statusInfo, setStatusInfo] = useState(null);
   const [channels, setChannels] = useState(null);
@@ -43,7 +43,7 @@ export default function App() {
 
   const logout = useCallback(() => {
     setTokens(null);
-    setUser("");
+    setUserEmail("");
     setOverview(EMPTY_OVERVIEW);
     setStatusInfo(null);
     setChannels(null);
@@ -119,8 +119,8 @@ export default function App() {
     [callApi]
   );
 
-  async function handleLogin(username, newTokens) {
-    setUser(username);
+  async function handleLogin(emailValue, newTokens) {
+    setUserEmail(emailValue);
     setTokens(newTokens);
     await refreshAll(newTokens);
   }
@@ -171,7 +171,7 @@ export default function App() {
               </div>
             </div>
             <div className="header-actions">
-              <span className="user-badge">@{user}</span>
+              <span className="user-badge">{userEmail}</span>
               <button
                 type="button"
                 className="btn-secondary"
@@ -201,7 +201,7 @@ export default function App() {
             <div className="kpi-card glass-surface">
               <div className="kpi-label">Monthly Recurring Total</div>
               <div className="kpi-value">₹{overview.total_monthly_spend}</div>
-              <div className="kpi-caption">Tracked from selected billing emails</div>
+              <div className="kpi-caption">Auto-loaded recurring subscriptions</div>
             </div>
 
             <div className="kpi-card kpi-card--leak glass-surface">

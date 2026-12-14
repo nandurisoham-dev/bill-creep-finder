@@ -17,8 +17,6 @@ from typing import Any
 import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
-from google.auth.transport import requests as google_requests
-from google.oauth2 import id_token
 from sqlalchemy import (
     Boolean,
     Column,
@@ -45,13 +43,71 @@ DEFAULT_CSV_CANDIDATES = [
 ]
 
 SECRET_KEY = os.getenv("SECRET_KEY", "change-me-in-production")
-GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
 REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "14"))
 
 PROTECTED_DEFAULT_CATEGORIES = {"broadband", "utilities", "utility", "insurance", "rent", "healthcare"}
 AUTONOMY_MODES = {"observe_only", "auto_draft", "auto_escalate_isolated"}
+
+DEFAULT_USER_SUBSCRIPTIONS = [
+    {
+        "name": "Netflix",
+        "category": "streaming",
+        "billing_cycle": "monthly",
+        "current_amount": 649.0,
+        "previous_amount": 499.0,
+        "baseline_amount": 499.0,
+        "charge_count": 2,
+        "change_type": "Base Tariff Hike",
+        "change_evidence": "Latest billing email shows monthly plan increased from ₹499.00 to ₹649.00.",
+        "sender_domain": "netflix.com",
+        "status": "Hike_Detected",
+        "days_ago": 3,
+    },
+    {
+        "name": "Spotify",
+        "category": "music",
+        "billing_cycle": "monthly",
+        "current_amount": 179.0,
+        "previous_amount": 119.0,
+        "baseline_amount": 119.0,
+        "charge_count": 2,
+        "change_type": "Promo Discount Expired",
+        "change_evidence": "Introductory rate ended; billed ₹179.00 instead of ₹119.00.",
+        "sender_domain": "spotify.com",
+        "status": "Hike_Detected",
+        "days_ago": 6,
+    },
+    {
+        "name": "Google One",
+        "category": "cloud",
+        "billing_cycle": "monthly",
+        "current_amount": 130.0,
+        "previous_amount": 130.0,
+        "baseline_amount": 130.0,
+        "charge_count": 2,
+        "change_type": "Unchanged Renewal",
+        "change_evidence": "Consistent monthly renewal of ₹130.00 for 100 GB storage.",
+        "sender_domain": "google.com",
+        "status": "Active",
+        "days_ago": 9,
+    },
+    {
+        "name": "JioFiber",
+        "category": "broadband",
+        "billing_cycle": "monthly",
+        "current_amount": 699.0,
+        "previous_amount": 699.0,
+        "baseline_amount": 699.0,
+        "charge_count": 2,
+        "change_type": "Unchanged Renewal",
+        "change_evidence": "Protected broadband category billed steadily at ₹699.00/month.",
+        "sender_domain": "jio.com",
+        "status": "Active",
+        "days_ago": 12,
+    },
+]
 
 MERCHANT_CATEGORY_HINTS = {
     "netflix": "streaming",
@@ -83,6 +139,7 @@ MERCHANT_CATEGORY_HINTS = {
     "midjourney": "ai_dev",
     "airtel": "broadband",
     "jio": "broadband",
+    "jiofiber": "broadband",
     "act fibernet": "broadband",
 }
 
@@ -108,6 +165,11 @@ def iso_z(dt: datetime | None) -> str | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def is_valid_email(value: str) -> bool:
+    cleaned = (value or "").strip().lower()
+    return bool(re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", cleaned))
 
 
 def _resolve_csv_path() -> Path | None:
@@ -231,6 +293,7 @@ class User(Base):
     id = Column(Integer, primary_key=True, index=True)
     user_name = Column(String(120), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
+    google_sub = Column(String(255), unique=True, nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), nullable=False, default=utc_now)
 
 
@@ -366,6 +429,11 @@ def init_db() -> None:
                 cols = {c["name"] for c in inspector.get_columns("agent_actions")}
                 if "reasoning_trace_json" not in cols:
                     conn.execute(text("ALTER TABLE agent_actions ADD COLUMN reasoning_trace_json TEXT DEFAULT '[]'"))
+            if "users" in tables:
+                cols = {c["name"] for c in inspector.get_columns("users")}
+                if "google_sub" not in cols:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN google_sub VARCHAR(255)"))
+                conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_google_sub ON users (google_sub)"))
     load_price_history_catalog()
 
 
@@ -387,24 +455,6 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
         return ph.verify(password_hash, plain_password)
     except (VerifyMismatchError, InvalidHashError, Exception):
         return False
-
-
-def verify_google_id_token(credential: str) -> dict[str, Any]:
-    if not GOOGLE_CLIENT_ID:
-        raise ValueError("GOOGLE_CLIENT_ID is not configured on the backend")
-    idinfo = id_token.verify_oauth2_token(
-        credential,
-        google_requests.Request(),
-        GOOGLE_CLIENT_ID,
-    )
-    email = (idinfo.get("email") or "").strip().lower()
-    if not email or not idinfo.get("email_verified"):
-        raise ValueError("Google account email is missing or not verified")
-    return {
-        "email": email,
-        "sub": str(idinfo.get("sub") or ""),
-        "name": idinfo.get("name") or email.split("@")[0],
-    }
 
 
 def _create_token(subject: str, token_type: str, expires_delta: timedelta) -> str:
@@ -437,13 +487,96 @@ def decode_token(token: str, expected_type: str) -> str | None:
         return None
 
 
-def get_or_create_policy(db: Session, user_id: int) -> AgentPolicy:
+def get_or_create_policy(db: Session, user_id: int, default_email: str | None = None) -> AgentPolicy:
     policy = db.query(AgentPolicy).filter(AgentPolicy.user_id == user_id).first()
     if not policy:
-        policy = AgentPolicy(user_id=user_id, autonomy_mode="auto_draft", updated_at=utc_now())
+        policy = AgentPolicy(
+            user_id=user_id,
+            autonomy_mode="auto_draft",
+            contact_email=default_email,
+            updated_at=utc_now(),
+        )
         db.add(policy)
         db.flush()
+    elif default_email and not policy.contact_email:
+        policy.contact_email = default_email
     return policy
+
+
+def seed_default_subscriptions_for_user(db: Session, user_id: int) -> int:
+    existing_count = db.query(Subscription).filter(Subscription.user_id == user_id).count()
+    if existing_count > 0:
+        return 0
+
+    now = utc_now()
+    for idx in range(3):
+        ch = hashlib.sha256(f"seed-cohort-netflix-{idx}-{now.strftime('%Y-%m')}".encode()).hexdigest()
+        if not db.query(RadarSignal).filter(RadarSignal.cohort_hash == ch).first():
+            db.add(
+                RadarSignal(
+                    cohort_hash=ch,
+                    merchant_key="netflix",
+                    billing_cycle="monthly",
+                    pct_hike=30.06,
+                    change_type="Base Tariff Hike",
+                    observed_at=now - timedelta(days=2),
+                )
+            )
+
+    added = 0
+    for item in DEFAULT_USER_SUBSCRIPTIONS:
+        billed_at = now - timedelta(days=int(item.get("days_ago", 5)))
+        sub = Subscription(
+            user_id=user_id,
+            name=item["name"],
+            category=item["category"],
+            payment_method="Auto-Detected Billing Email",
+            billing_cycle=item["billing_cycle"],
+            current_amount=float(item["current_amount"]),
+            previous_amount=item.get("previous_amount"),
+            baseline_amount=item.get("baseline_amount"),
+            charge_count=int(item.get("charge_count", 1)),
+            change_type=item["change_type"],
+            change_evidence=item["change_evidence"],
+            sender_domain=item.get("sender_domain"),
+            status=item.get("status", "Active"),
+            agent_paused=False,
+            last_billed_at=billed_at,
+            created_at=billed_at,
+            updated_at=now,
+        )
+        db.add(sub)
+        db.flush()
+
+        fp = hashlib.sha256(f"auto-seed:{user_id}:{sub.name.lower()}:{sub.current_amount}".encode()).hexdigest()
+        if not db.query(IngestedSignal).filter(IngestedSignal.fingerprint == fp).first():
+            db.add(
+                IngestedSignal(
+                    user_id=user_id,
+                    fingerprint=fp,
+                    source="auto_detected_billing_email",
+                    sender_domain=sub.sender_domain,
+                    merchant=sub.name,
+                    amount=sub.current_amount,
+                    currency="INR",
+                    raw_persisted=False,
+                    created_at=billed_at,
+                )
+            )
+        added += 1
+
+    db.add(
+        AuditLog(
+            user_id=user_id,
+            subscription_id=None,
+            event_type="SUBSCRIPTIONS_AUTO_POPULATED",
+            detail=f"Automatically loaded {added} recurring subscriptions for your account.",
+            created_at=now,
+        )
+    )
+    db.flush()
+    run_autonomous_cycle(db, user_id)
+    return added
 
 
 def policy_to_dict(policy: AgentPolicy) -> dict[str, Any]:
@@ -1303,6 +1436,9 @@ def action_to_dict(act: AgentAction) -> dict[str, Any]:
 
 def build_overview(db: Session, user_id: int) -> dict[str, Any]:
     policy = get_or_create_policy(db, user_id)
+    seed_default_subscriptions_for_user(db, user_id)
+    db.commit()
+
     subs = db.query(Subscription).filter(Subscription.user_id == user_id).order_by(Subscription.id.desc()).all()
     actions = db.query(AgentAction).filter(AgentAction.user_id == user_id).order_by(AgentAction.id.desc()).all()
 

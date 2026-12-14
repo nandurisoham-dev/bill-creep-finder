@@ -1,13 +1,80 @@
-import { useState } from "react";
-import { GoogleLogin } from "@react-oauth/google";
+import { useEffect, useRef, useState } from "react";
 
 export default function AuthPanel({ callApi, onLogin }) {
   const [isRegister, setIsRegister] = useState(false);
-  const [username, setUsername] = useState("");
+  const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [msg, setMsg] = useState("");
   const [isError, setIsError] = useState(false);
   const [busy, setBusy] = useState(false);
+  const googleButtonRef = useRef(null);
+  const googleHandlersRef = useRef({ callApi, onLogin });
+  const googleClientId = import.meta.env.VITE_GOOGLE_CLIENT_ID?.trim();
+
+  useEffect(() => {
+    googleHandlersRef.current = { callApi, onLogin };
+  }, [callApi, onLogin]);
+
+  useEffect(() => {
+    if (!googleClientId) return undefined;
+
+    let disposed = false;
+    let timerId;
+    let attempts = 0;
+
+    const renderGoogleButton = () => {
+      const identity = window.google?.accounts?.id;
+      if (!identity || !googleButtonRef.current) {
+        attempts += 1;
+        if (!disposed && attempts < 100) timerId = window.setTimeout(renderGoogleButton, 100);
+        return;
+      }
+
+      identity.initialize({
+        client_id: googleClientId,
+        auto_select: false,
+        callback: async (response) => {
+          if (!response?.credential) {
+            setIsError(true);
+            setMsg("Google sign-in did not return a credential.");
+            return;
+          }
+
+          setBusy(true);
+          setMsg("");
+          setIsError(false);
+          try {
+            const { callApi: send, onLogin: completeLogin } = googleHandlersRef.current;
+            const session = await send("/auth/google", {
+              method: "POST",
+              body: { credential: response.credential },
+              useAuth: false,
+            });
+            completeLogin?.(session.email || session.user_name, session);
+          } catch (err) {
+            setIsError(true);
+            setMsg(err.message);
+          } finally {
+            setBusy(false);
+          }
+        },
+      });
+
+      identity.renderButton(googleButtonRef.current, {
+        theme: "outline",
+        size: "large",
+        text: "continue_with",
+        shape: "rectangular",
+        width: 320,
+      });
+    };
+
+    renderGoogleButton();
+    return () => {
+      disposed = true;
+      if (timerId) window.clearTimeout(timerId);
+    };
+  }, [googleClientId]);
 
   async function handleSubmit(e) {
     e.preventDefault();
@@ -21,57 +88,25 @@ export default function AuthPanel({ callApi, onLogin }) {
     }
 
     setBusy(true);
-    const cleanUser = username.trim().toLowerCase();
+    const cleanEmail = email.trim().toLowerCase();
 
     try {
       if (isRegister) {
         await callApi("/auth/register", {
           method: "POST",
-          body: { user_name: cleanUser, password },
+          body: { email: cleanEmail, password },
           useAuth: false,
         });
         setIsRegister(false);
-        setMsg("Account created. Sign in now.");
+        setMsg("Account created. Sign in with your email now.");
       } else {
         const tokens = await callApi("/auth/login", {
           method: "POST",
-          body: { username: cleanUser, password },
+          body: { email: cleanEmail, password },
           useAuth: false,
         });
-        onLogin?.(cleanUser, tokens);
+        onLogin?.(tokens.email || cleanEmail, tokens);
       }
-    } catch (err) {
-      setIsError(true);
-      setMsg(err.message);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleGoogleSuccess(credentialResponse) {
-    if (!credentialResponse?.credential) {
-      setIsError(true);
-      setMsg("No Google credential received");
-      return;
-    }
-    setBusy(true);
-    setMsg("");
-    setIsError(false);
-    try {
-      const tokens = await callApi("/auth/google", {
-        method: "POST",
-        body: { credential: credentialResponse.credential },
-        useAuth: false,
-      });
-      let label = "google-user";
-      try {
-        const payloadPart = credentialResponse.credential.split(".")[1];
-        const decoded = JSON.parse(atob(payloadPart.replace(/-/g, "+").replace(/_/g, "/")));
-        if (decoded?.email) label = String(decoded.email).toLowerCase();
-      } catch {
-        // fallback label
-      }
-      onLogin?.(label, tokens);
     } catch (err) {
       setIsError(true);
       setMsg(err.message);
@@ -89,7 +124,7 @@ export default function AuthPanel({ callApi, onLogin }) {
         </div>
         <h1 className="auth-headline">Autonomous bill-change investigation.</h1>
         <p className="auth-subtext">
-          Monitors selected billing emails after a one-time setup, compares new invoices against earlier ones, checks our opt-in Price-Change Radar, and acts within your guardrails.
+          Sign in with your email or Google to automatically view your recurring subscriptions, detect price hikes, and review dispute drafts.
         </p>
 
         <div className="auth-switcher">
@@ -119,22 +154,22 @@ export default function AuthPanel({ callApi, onLogin }) {
 
         <form onSubmit={handleSubmit} className="form-stack">
           <label className="field-group">
-            <span>Username</span>
+            <span>Email Address</span>
             <input
-              type="text"
+              type="email"
               required
-              autoComplete="username"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
+              autoComplete="email"
+              placeholder="you@example.com"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
             />
           </label>
 
           <label className="field-group">
-            <span>Password (min 4 characters)</span>
+            <span>Password</span>
             <input
               type="password"
               required
-              minLength={4}
               autoComplete={isRegister ? "new-password" : "current-password"}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -152,16 +187,12 @@ export default function AuthPanel({ callApi, onLogin }) {
           </button>
         </form>
 
-        <div className="oauth-divider">or continue with</div>
-        <div className="oauth-wrap">
-          <GoogleLogin
-            onSuccess={handleGoogleSuccess}
-            onError={() => {
-              setIsError(true);
-              setMsg("Google Sign-In failed");
-            }}
-          />
-        </div>
+        {googleClientId && (
+          <div className="google-signin-area">
+            <div className="google-signin-divider"><span>or</span></div>
+            <div className="google-signin-button" ref={googleButtonRef} />
+          </div>
+        )}
       </div>
     </div>
   );
