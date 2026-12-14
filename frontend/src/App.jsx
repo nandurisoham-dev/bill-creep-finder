@@ -85,7 +85,10 @@ export default function App() {
 
       const data = await res.json().catch(() => null);
       if (!res.ok) {
-        throw new Error(data?.detail || `Error ${res.status}`);
+        const detail = Array.isArray(data?.detail)
+          ? data.detail.map((d) => d.msg).join(", ")
+          : data?.detail;
+        throw new Error(detail || `Error ${res.status}`);
       }
       return data;
     },
@@ -134,6 +137,21 @@ export default function App() {
       setBusyAgent(false);
     }
   }
+
+  async function handleRunAgent(endpoint, label) {
+    setBusyAgent(true);
+    try {
+      await callApi(endpoint, { method: "POST" });
+      notify(`${label} completed`);
+      await refreshAll();
+    } catch (err) {
+      notify(err.message);
+    } finally {
+      setBusyAgent(false);
+    }
+  }
+
+  const datasetInfo = statusInfo?.price_history_dataset || channels?.price_history_dataset;
 
   return (
     <div className="app-root">
