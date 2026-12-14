@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { GoogleLogin } from "@react-oauth/google";
 
 export default function AuthPanel({ callApi, onLogin }) {
   const [isRegister, setIsRegister] = useState(false);
@@ -39,6 +40,38 @@ export default function AuthPanel({ callApi, onLogin }) {
         });
         onLogin?.(cleanUser, tokens);
       }
+    } catch (err) {
+      setIsError(true);
+      setMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleGoogleSuccess(credentialResponse) {
+    if (!credentialResponse?.credential) {
+      setIsError(true);
+      setMsg("No Google credential received");
+      return;
+    }
+    setBusy(true);
+    setMsg("");
+    setIsError(false);
+    try {
+      const tokens = await callApi("/auth/google", {
+        method: "POST",
+        body: { credential: credentialResponse.credential },
+        useAuth: false,
+      });
+      let label = "google-user";
+      try {
+        const payloadPart = credentialResponse.credential.split(".")[1];
+        const decoded = JSON.parse(atob(payloadPart.replace(/-/g, "+").replace(/_/g, "/")));
+        if (decoded?.email) label = String(decoded.email).toLowerCase();
+      } catch {
+        // fallback label
+      }
+      onLogin?.(label, tokens);
     } catch (err) {
       setIsError(true);
       setMsg(err.message);
@@ -97,10 +130,11 @@ export default function AuthPanel({ callApi, onLogin }) {
           </label>
 
           <label className="field-group">
-            <span>Password</span>
+            <span>Password (min 4 characters)</span>
             <input
               type="password"
               required
+              minLength={4}
               autoComplete={isRegister ? "new-password" : "current-password"}
               value={password}
               onChange={(e) => setPassword(e.target.value)}
@@ -117,6 +151,17 @@ export default function AuthPanel({ callApi, onLogin }) {
             {busy ? "Please wait..." : isRegister ? "Create Account" : "Sign In"}
           </button>
         </form>
+
+        <div className="oauth-divider">or continue with</div>
+        <div className="oauth-wrap">
+          <GoogleLogin
+            onSuccess={handleGoogleSuccess}
+            onError={() => {
+              setIsError(true);
+              setMsg("Google Sign-In failed");
+            }}
+          />
+        </div>
       </div>
     </div>
   );

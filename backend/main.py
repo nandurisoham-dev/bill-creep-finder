@@ -40,6 +40,7 @@ from functions import (
     simulate_billing_investigation,
     sub_to_dict,
     utc_now,
+    verify_google_id_token,
     verify_password,
     worker,
 )
@@ -62,7 +63,7 @@ async def lifespan(_: FastAPI):
         worker.stop()
 
 
-app = FastAPI(title="Bill Creep Finder Autonomous Agent API", version="2.1.0", lifespan=lifespan)
+app = FastAPI(title="Bill Creep Finder Autonomous Agent API", version="2.2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -109,6 +110,10 @@ class RegisterIn(BaseModel):
 
 class RefreshIn(BaseModel):
     refresh_token: str = Field(min_length=10)
+
+
+class GoogleAuthIn(BaseModel):
+    credential: str = Field(min_length=10)
 
 
 class BillingEmailIn(BaseModel):
@@ -187,6 +192,35 @@ def login(
     user = db.query(User).filter(User.user_name == clean_name).first()
     if not user or not verify_password(password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+    return {
+        "access_token": create_access_token(user.user_name),
+        "refresh_token": create_refresh_token(user.user_name),
+        "token_type": "bearer",
+    }
+
+
+@app.post("/auth/google")
+def auth_google(payload: GoogleAuthIn, db: Session = Depends(get_db)):
+    try:
+        google_user = verify_google_id_token(payload.credential)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc))
+
+    clean_name = google_user["email"]
+    user = db.query(User).filter(User.user_name == clean_name).first()
+    if not user:
+        random_pw = f"google-oauth:{google_user['sub']}:{os.urandom(12).hex()}"
+        user = User(
+            user_name=clean_name,
+            password_hash=hash_password(random_pw),
+            created_at=utc_now(),
+        )
+        db.add(user)
+        db.flush()
+        policy = get_or_create_policy(db, user.id)
+        policy.contact_email = clean_name
+        db.commit()
+
     return {
         "access_token": create_access_token(user.user_name),
         "refresh_token": create_refresh_token(user.user_name),

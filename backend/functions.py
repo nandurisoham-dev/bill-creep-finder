@@ -17,6 +17,8 @@ from typing import Any
 import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token
 from sqlalchemy import (
     Boolean,
     Column,
@@ -43,6 +45,7 @@ DEFAULT_CSV_CANDIDATES = [
 ]
 
 SECRET_KEY = os.getenv("SECRET_KEY", "change-me-in-production")
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
 REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "14"))
@@ -384,6 +387,24 @@ def verify_password(plain_password: str, password_hash: str) -> bool:
         return ph.verify(password_hash, plain_password)
     except (VerifyMismatchError, InvalidHashError, Exception):
         return False
+
+
+def verify_google_id_token(credential: str) -> dict[str, Any]:
+    if not GOOGLE_CLIENT_ID:
+        raise ValueError("GOOGLE_CLIENT_ID is not configured on the backend")
+    idinfo = id_token.verify_oauth2_token(
+        credential,
+        google_requests.Request(),
+        GOOGLE_CLIENT_ID,
+    )
+    email = (idinfo.get("email") or "").strip().lower()
+    if not email or not idinfo.get("email_verified"):
+        raise ValueError("Google account email is missing or not verified")
+    return {
+        "email": email,
+        "sub": str(idinfo.get("sub") or ""),
+        "name": idinfo.get("name") or email.split("@")[0],
+    }
 
 
 def _create_token(subject: str, token_type: str, expires_delta: timedelta) -> str:
