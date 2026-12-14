@@ -67,6 +67,7 @@ export default function SubscriptionSection({ subscriptions = [], callApi, onRef
           {subscriptions.map((sub) => {
             const isCohort = sub.radar?.scope === "Cohort-Wide Hike";
             const isIsolated = sub.radar?.scope === "Isolated Hike";
+            const bench = sub.radar?.historical_benchmark;
 
             return (
               <div key={sub.id} className="sub-card">
@@ -113,6 +114,23 @@ export default function SubscriptionSection({ subscriptions = [], callApi, onRef
                   <p className="sub-tip">
                     <strong>Radar:</strong> {sub.radar.summary}
                   </p>
+                )}
+
+                {bench && (
+                  <div className="benchmark-box">
+                    <strong>Historical Dataset Evidence:</strong> {bench.plan} rose{" "}
+                    {bench.previous_price} → {bench.current_price} {bench.currency}/{bench.per} (+{bench.pct_increase}%, effective {bench.effective_from}).
+                    {bench.evidence_url && (
+                      <a
+                        className="benchmark-link"
+                        href={bench.evidence_url}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Archive Source
+                      </a>
+                    )}
+                  </div>
                 )}
 
                 <div className="sub-card__stats">

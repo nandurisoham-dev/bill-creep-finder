@@ -138,19 +138,6 @@ export default function App() {
     }
   }
 
-  async function handleRunAgent(endpoint, label) {
-    setBusyAgent(true);
-    try {
-      await callApi(endpoint, { method: "POST" });
-      notify(`${label} completed`);
-      await refreshAll();
-    } catch (err) {
-      notify(err.message);
-    } finally {
-      setBusyAgent(false);
-    }
-  }
-
   const datasetInfo = statusInfo?.price_history_dataset || channels?.price_history_dataset;
 
   return (
@@ -227,7 +214,8 @@ export default function App() {
               <div className="kpi-label">Price-Change Radar</div>
               <div className="kpi-value">{statusInfo?.radar_cohort_signals ?? 0}</div>
               <div className="kpi-caption">
-                Cohort signals · Worker ticks: {statusInfo?.worker?.ticks ?? 0}
+                Cohort signals · Benchmark catalog:{" "}
+                {datasetInfo?.loaded ? `${datasetInfo.services_count} services (${datasetInfo.records_count} rows)` : "Not loaded"}
               </div>
             </div>
           </section>

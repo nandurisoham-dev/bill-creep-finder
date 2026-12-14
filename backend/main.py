@@ -33,7 +33,9 @@ from functions import (
     ingest_billing_email,
     init_db,
     iso_z,
+    lookup_historical_price_evidence,
     policy_to_dict,
+    price_history_stats,
     run_autonomous_cycle,
     simulate_billing_investigation,
     sub_to_dict,
@@ -60,7 +62,7 @@ async def lifespan(_: FastAPI):
         worker.stop()
 
 
-app = FastAPI(title="Bill Creep Finder Autonomous Agent API", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="Bill Creep Finder Autonomous Agent API", version="2.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -149,8 +151,17 @@ def health():
         "status": "ok",
         "service": "Bill Creep Finder Autonomous Agent (India)",
         "db": "connected" if check_db_health() else "error",
+        "price_history_dataset": price_history_stats(),
         "worker": worker.status_dict(),
     }
+
+
+@app.get("/radar/history/{merchant}")
+def merchant_price_history(merchant: str, _: User = Depends(get_current_user)):
+    result = lookup_historical_price_evidence(merchant)
+    if not result:
+        return {"found": False, "merchant": merchant, "dataset": price_history_stats()}
+    return {"found": True, **result}
 
 
 @app.post("/auth/register")
@@ -207,6 +218,7 @@ def ingestion_channels(current_user: User = Depends(get_current_user), db: Sessi
         "v1_scope": "Selected billing email sources only",
         "upi_integration_status": "Pending confirmed integration access (v2)",
         "radar_opt_in": bool(policy.radar_opt_in),
+        "price_history_dataset": price_history_stats(),
         "privacy_guarantees": [
             "Monitors only user-selected billing email senders or forwarded invoices",
             "Raw email bodies are compared in memory and discarded immediately — never stored",
@@ -261,6 +273,7 @@ def agent_status(current_user: User = Depends(get_current_user), db: Session = D
         "forwarding_alias": build_forwarding_alias(current_user.id),
         "events_ingested": events_count,
         "radar_cohort_signals": radar_signals_count,
+        "price_history_dataset": price_history_stats(),
         "worker": worker.status_dict(),
         "settings": policy_to_dict(policy),
         "actions": {

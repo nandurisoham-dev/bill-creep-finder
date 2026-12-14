@@ -9,6 +9,8 @@ export default function ZeroEntryPanel({ channels, statusInfo, onNotify }) {
     }
   }
 
+  const dataset = channels?.price_history_dataset || statusInfo?.price_history_dataset;
+
   return (
     <section className="panel-card glass-surface">
       <div className="panel-head">
@@ -44,6 +46,18 @@ export default function ZeroEntryPanel({ channels, statusInfo, onNotify }) {
           </div>
           <p className="sub-tip">
             Only emails from your selected billing senders or forwarding rule are inspected—never your personal inbox.
+          </p>
+        </div>
+
+        <div className="sub-card">
+          <div className="sub-card__top">
+            <strong>Historical Price-Change Catalog</strong>
+            <span className={`meta-pill ${dataset?.loaded ? "" : "meta-pill--muted"}`}>
+              {dataset?.loaded ? `${dataset.services_count} Services · ${dataset.records_count} Records` : "Standby"}
+            </span>
+          </div>
+          <p className="sub-tip">
+            Cross-references detected hikes against documented subscription price revisions to distinguish widespread tariff changes from isolated increases.
           </p>
         </div>
 

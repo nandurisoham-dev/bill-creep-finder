@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import os
@@ -31,8 +32,15 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parent / "data" / "bill_creep_finder.db"
+BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_DB_PATH = BASE_DIR / "data" / "bill_creep_finder.db"
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DEFAULT_DB_PATH}")
+
+DEFAULT_CSV_CANDIDATES = [
+    Path(os.getenv("PRICE_HISTORY_CSV_PATH", "")),
+    BASE_DIR.parent / "datasets" / "subscription-price-history.csv",
+    BASE_DIR / "datasets" / "subscription-price-history.csv",
+]
 
 SECRET_KEY = os.getenv("SECRET_KEY", "change-me-in-production")
 JWT_ALGORITHM = "HS256"
@@ -47,18 +55,29 @@ MERCHANT_CATEGORY_HINTS = {
     "hotstar": "streaming",
     "jiocinema": "streaming",
     "prime video": "streaming",
+    "amazon prime": "streaming",
+    "disney+": "streaming",
     "youtube": "streaming",
+    "crunchyroll": "streaming",
+    "apple tv": "streaming",
     "spotify": "music",
     "apple music": "music",
+    "amazon music": "music",
     "jiosaavn": "music",
     "icloud": "cloud",
     "google one": "cloud",
     "dropbox": "cloud",
+    "microsoft 365": "productivity",
     "notion": "productivity",
+    "canva": "productivity",
+    "adobe": "productivity",
     "figma": "productivity",
     "chatgpt": "ai_dev",
     "claude": "ai_dev",
+    "cursor": "ai_dev",
     "github": "ai_dev",
+    "lovable": "ai_dev",
+    "midjourney": "ai_dev",
     "airtel": "broadband",
     "jio": "broadband",
     "act fibernet": "broadband",
@@ -72,6 +91,8 @@ engine = create_engine(DATABASE_URL, connect_args=connect_args, future=True)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False, future=True)
 
 _DB_WRITE_LOCK = threading.RLock()
+_PRICE_HISTORY_CACHE: dict[str, list[dict[str, Any]]] | None = None
+_PRICE_HISTORY_SOURCE_PATH: str | None = None
 
 
 def utc_now() -> datetime:
@@ -84,6 +105,121 @@ def iso_z(dt: datetime | None) -> str | None:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _resolve_csv_path() -> Path | None:
+    for candidate in DEFAULT_CSV_CANDIDATES:
+        if str(candidate) and candidate.is_file():
+            return candidate
+    return None
+
+
+def load_price_history_catalog(force_reload: bool = False) -> dict[str, list[dict[str, Any]]]:
+    global _PRICE_HISTORY_CACHE, _PRICE_HISTORY_SOURCE_PATH
+    if _PRICE_HISTORY_CACHE is not None and not force_reload:
+        return _PRICE_HISTORY_CACHE
+
+    catalog: dict[str, list[dict[str, Any]]] = {}
+    csv_path = _resolve_csv_path()
+    if not csv_path:
+        _PRICE_HISTORY_CACHE = catalog
+        _PRICE_HISTORY_SOURCE_PATH = None
+        return catalog
+
+    try:
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                service = (row.get("service") or "").strip()
+                if not service:
+                    continue
+                try:
+                    price_val = float(row.get("price") or 0.0)
+                except ValueError:
+                    price_val = 0.0
+                entry = {
+                    "service": service,
+                    "plan": (row.get("plan") or "").strip(),
+                    "plan_line": (row.get("plan_line") or "").strip(),
+                    "price": price_val,
+                    "currency": (row.get("currency") or "USD").strip().upper(),
+                    "per": (row.get("per") or "month").strip().lower(),
+                    "first_seen": (row.get("first_seen") or "").strip(),
+                    "last_seen": (row.get("last_seen") or "").strip(),
+                    "still_current": str(row.get("still_current") or "").strip().lower() == "true",
+                    "evidence_url": (row.get("evidence_url") or "").strip(),
+                    "mapsub_page": (row.get("mapsub_page") or "").strip(),
+                }
+                catalog.setdefault(service.lower(), []).append(entry)
+        for key in catalog:
+            catalog[key].sort(key=lambda r: (r["plan"], r["first_seen"]))
+        _PRICE_HISTORY_SOURCE_PATH = str(csv_path)
+    except Exception:
+        catalog = {}
+        _PRICE_HISTORY_SOURCE_PATH = None
+
+    _PRICE_HISTORY_CACHE = catalog
+    return catalog
+
+
+def lookup_historical_price_evidence(merchant: str) -> dict[str, Any] | None:
+    catalog = load_price_history_catalog()
+    if not catalog or not merchant:
+        return None
+    m_lower = merchant.strip().lower()
+    rows = catalog.get(m_lower)
+    if not rows:
+        for k, v in catalog.items():
+            if m_lower in k or k in m_lower:
+                rows = v
+                break
+    if not rows:
+        return None
+
+    plans: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        plans.setdefault(r["plan"] or "Standard", []).append(r)
+
+    hikes_found: list[dict[str, Any]] = []
+    for plan_name, entries in plans.items():
+        if len(entries) >= 2:
+            prev_row = entries[-2]
+            curr_row = entries[-1]
+            if curr_row["price"] > prev_row["price"] and prev_row["price"] > 0:
+                pct = round(((curr_row["price"] - prev_row["price"]) / prev_row["price"]) * 100.0, 2)
+                hikes_found.append(
+                    {
+                        "plan": plan_name,
+                        "previous_price": prev_row["price"],
+                        "current_price": curr_row["price"],
+                        "currency": curr_row["currency"],
+                        "per": curr_row["per"],
+                        "pct_increase": pct,
+                        "effective_from": curr_row["first_seen"],
+                        "evidence_url": curr_row["evidence_url"] or curr_row["mapsub_page"],
+                    }
+                )
+
+    latest = rows[-1]
+    return {
+        "service": latest["service"],
+        "total_records": len(rows),
+        "plans_tracked": len(plans),
+        "documented_hikes": hikes_found,
+        "mapsub_page": latest["mapsub_page"],
+        "latest_evidence_url": latest["evidence_url"],
+    }
+
+
+def price_history_stats() -> dict[str, Any]:
+    catalog = load_price_history_catalog()
+    total_rows = sum(len(v) for v in catalog.values())
+    return {
+        "loaded": bool(catalog),
+        "csv_path": _PRICE_HISTORY_SOURCE_PATH,
+        "services_count": len(catalog),
+        "records_count": total_rows,
+    }
 
 
 class User(Base):
@@ -227,6 +363,7 @@ def init_db() -> None:
                 cols = {c["name"] for c in inspector.get_columns("agent_actions")}
                 if "reasoning_trace_json" not in cols:
                     conn.execute(text("ALTER TABLE agent_actions ADD COLUMN reasoning_trace_json TEXT DEFAULT '[]'"))
+    load_price_history_catalog()
 
 
 def check_db_health() -> bool:
@@ -342,7 +479,7 @@ def _ai_extract_invoice(
         return None
 
     base_url = os.getenv("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
-    model = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+    model = os.getenv("LLM_MODEL", "gemini-3.5-flash-lite")
     prompt_blob = "\n".join(
         x
         for x in [
@@ -399,7 +536,7 @@ def _ai_extract_invoice(
             "change_driver": str(parsed.get("change_driver") or "Standard Renewal"),
             "evidence_note": str(parsed.get("evidence_note") or "").strip(),
             "category": _infer_category(merchant),
-            "parsed_with": "server_llm",
+            "parsed_with": f"server_llm:{model}",
         }
     except (urllib.error.URLError, TimeoutError, KeyError, ValueError, TypeError):
         return None
@@ -560,12 +697,16 @@ def _record_radar_signal_if_opted_in(
 
 
 def get_radar_verdict(db: Session, sub: Subscription, policy: AgentPolicy) -> dict[str, Any]:
+    hist = lookup_historical_price_evidence(sub.name)
+    hist_hike = hist["documented_hikes"][-1] if (hist and hist.get("documented_hikes")) else None
+
     if not policy.radar_opt_in:
         return {
             "enabled": False,
             "scope": "Radar Opt-Out",
             "peer_count": 0,
             "median_hike_pct": 0.0,
+            "historical_benchmark": hist_hike,
             "summary": "Opt in to Price-Change Radar to compare this bill against anonymized Indian cohorts.",
         }
 
@@ -579,6 +720,7 @@ def get_radar_verdict(db: Session, sub: Subscription, policy: AgentPolicy) -> di
             "scope": "Stable Bill",
             "peer_count": 0,
             "median_hike_pct": 0.0,
+            "historical_benchmark": hist_hike,
             "summary": "No price increase detected on the latest billing email.",
         }
 
@@ -595,19 +737,28 @@ def get_radar_verdict(db: Session, sub: Subscription, policy: AgentPolicy) -> di
     peer_count = len(matching_peers)
     median_pct = round(sum(float(p.pct_hike) for p in matching_peers) / peer_count, 1) if peer_count else hike_pct
 
-    if peer_count >= 2:
+    hist_note = ""
+    if hist_hike:
+        hist_note = (
+            f" Historical dataset also documents a {hist_hike['pct_increase']}% hike on "
+            f"{sub.name} ({hist_hike['plan']}) effective {hist_hike['effective_from']}."
+        )
+
+    if peer_count >= 2 or hist_hike:
         return {
             "enabled": True,
             "scope": "Cohort-Wide Hike",
             "peer_count": peer_count,
             "median_hike_pct": median_pct,
-            "summary": f"Affecting other customers: {peer_count} opted-in accounts saw a ~{median_pct}% hike on {sub.name}.",
+            "historical_benchmark": hist_hike,
+            "summary": f"Affecting other customers: {peer_count} opted-in accounts saw a ~{median_pct}% hike on {sub.name}.{hist_note}",
         }
     return {
         "enabled": True,
         "scope": "Isolated Hike",
         "peer_count": peer_count,
         "median_hike_pct": median_pct,
+        "historical_benchmark": hist_hike,
         "summary": f"Isolated to your account so far ({sub.change_type}) — no widespread cohort hike recorded.",
     }
 
