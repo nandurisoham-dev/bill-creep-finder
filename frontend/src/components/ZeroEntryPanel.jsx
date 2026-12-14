@@ -1,4 +1,8 @@
-export default function ZeroEntryPanel({ channels, statusInfo, onNotify }) {
+import { useState } from "react";
+
+export default function ZeroEntryPanel({ channels, statusInfo, callApi, onRefresh, onNotify }) {
+  const [scanningEmail, setScanningEmail] = useState(false);
+
   async function handleCopyAlias() {
     if (!channels?.forwarding_alias) return;
     try {
@@ -6,6 +10,25 @@ export default function ZeroEntryPanel({ channels, statusInfo, onNotify }) {
       onNotify?.("Billing email forwarding alias copied");
     } catch {
       onNotify?.(channels.forwarding_alias);
+    }
+  }
+
+  async function handleScanEmail() {
+    if (typeof callApi !== "function") {
+      onNotify?.("API client unavailable");
+      return;
+    }
+    setScanningEmail(true);
+    try {
+      const res = await callApi("/agent/scan-email", { method: "POST" });
+      onNotify?.(
+        `Inbox scan complete: matched ${res.matched_messages ?? 0}, added ${res.ingested_count ?? 0}`
+      );
+      await onRefresh?.();
+    } catch (err) {
+      onNotify?.(err.message);
+    } finally {
+      setScanningEmail(false);
     }
   }
 
@@ -45,8 +68,18 @@ export default function ZeroEntryPanel({ channels, statusInfo, onNotify }) {
             <span className="meta-pill">Active</span>
           </div>
           <p className="sub-tip">
-            Only emails from your selected billing senders or forwarding rule are inspected—never your personal inbox.
+            Scan your configured mailbox for subscription and billing emails or use your forwarding alias.
           </p>
+          <div className="sub-card__actions">
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={scanningEmail}
+              onClick={handleScanEmail}
+            >
+              {scanningEmail ? "Scanning Inbox..." : "Scan Email for Subscriptions"}
+            </button>
+          </div>
         </div>
 
         <div className="sub-card">

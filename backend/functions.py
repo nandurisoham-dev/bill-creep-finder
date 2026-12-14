@@ -13,7 +13,9 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
-
+import email
+import email.utils
+import imaplib
 import jwt
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerifyMismatchError
@@ -46,6 +48,12 @@ SECRET_KEY = os.getenv("SECRET_KEY", "change-me-in-production")
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60"))
 REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "14"))
+
+IMAP_HOST = os.getenv("IMAP_HOST", "imap.gmail.com").strip()
+IMAP_PORT = int(os.getenv("IMAP_PORT", "993"))
+IMAP_USER = os.getenv("IMAP_USER", "").strip()
+IMAP_PASS = os.getenv("IMAP_PASS", "").strip()
+IMAP_MAILBOX = os.getenv("IMAP_MAILBOX", "INBOX").strip()
 
 PROTECTED_DEFAULT_CATEGORIES = {"broadband", "utilities", "utility", "insurance", "rent", "healthcare"}
 AUTONOMY_MODES = {"observe_only", "auto_draft", "auto_escalate_isolated"}
@@ -502,81 +510,43 @@ def get_or_create_policy(db: Session, user_id: int, default_email: str | None = 
         policy.contact_email = default_email
     return policy
 
+def _build_csv_seed_items(catalog: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for idx, (_, rows) in enumerate(list(catalog.items())[:4]):
+        if not rows:
+            continue
+        latest = rows[-1]
+        prev = rows[-2] if len(rows) >= 2 else None
+        curr_amt = float(latest["price"] or 0.0)
+        prev_amt = float(prev["price"]) if prev and prev["price"] > 0 else None
+        has_hike = prev_amt is not None and curr_amt > prev_amt
+
+        service_name = latest["service"]
+        cycle = "yearly" if "year" in latest["per"] else ("weekly" if "week" in latest["per"] else "monthly")
+        items.append(
+            {
+                "name": service_name,
+                "category": _infer_category(service_name),
+                "billing_cycle": cycle,
+                "current_amount": curr_amt,
+                "previous_amount": prev_amt if has_hike else curr_amt,
+                "baseline_amount": prev_amt if prev_amt is not None else curr_amt,
+                "charge_count": 2 if prev_amt is not None else 1,
+                "change_type": "Base Tariff Hike" if has_hike else "Unchanged Renewal",
+                "change_evidence": (
+                    f"CSV history ({latest['plan'] or 'Standard'}): {latest['currency']} {prev_amt:.2f} -> {latest['currency']} {curr_amt:.2f} (from {latest['first_seen'] or 'catalog'})."
+                    if has_hike
+                    else f"CSV history ({latest['plan'] or 'Standard'}): {latest['currency']} {curr_amt:.2f}/{cycle}."
+                ),
+                "sender_domain": None,
+                "status": "Hike_Detected" if has_hike else "Active",
+                "days_ago": 3 + idx * 3,
+            }
+        )
+    return items
 
 def seed_default_subscriptions_for_user(db: Session, user_id: int) -> int:
-    existing_count = db.query(Subscription).filter(Subscription.user_id == user_id).count()
-    if existing_count > 0:
-        return 0
-
-    now = utc_now()
-    for idx in range(3):
-        ch = hashlib.sha256(f"seed-cohort-netflix-{idx}-{now.strftime('%Y-%m')}".encode()).hexdigest()
-        if not db.query(RadarSignal).filter(RadarSignal.cohort_hash == ch).first():
-            db.add(
-                RadarSignal(
-                    cohort_hash=ch,
-                    merchant_key="netflix",
-                    billing_cycle="monthly",
-                    pct_hike=30.06,
-                    change_type="Base Tariff Hike",
-                    observed_at=now - timedelta(days=2),
-                )
-            )
-
-    added = 0
-    for item in DEFAULT_USER_SUBSCRIPTIONS:
-        billed_at = now - timedelta(days=int(item.get("days_ago", 5)))
-        sub = Subscription(
-            user_id=user_id,
-            name=item["name"],
-            category=item["category"],
-            payment_method="Auto-Detected Billing Email",
-            billing_cycle=item["billing_cycle"],
-            current_amount=float(item["current_amount"]),
-            previous_amount=item.get("previous_amount"),
-            baseline_amount=item.get("baseline_amount"),
-            charge_count=int(item.get("charge_count", 1)),
-            change_type=item["change_type"],
-            change_evidence=item["change_evidence"],
-            sender_domain=item.get("sender_domain"),
-            status=item.get("status", "Active"),
-            agent_paused=False,
-            last_billed_at=billed_at,
-            created_at=billed_at,
-            updated_at=now,
-        )
-        db.add(sub)
-        db.flush()
-
-        fp = hashlib.sha256(f"auto-seed:{user_id}:{sub.name.lower()}:{sub.current_amount}".encode()).hexdigest()
-        if not db.query(IngestedSignal).filter(IngestedSignal.fingerprint == fp).first():
-            db.add(
-                IngestedSignal(
-                    user_id=user_id,
-                    fingerprint=fp,
-                    source="auto_detected_billing_email",
-                    sender_domain=sub.sender_domain,
-                    merchant=sub.name,
-                    amount=sub.current_amount,
-                    currency="INR",
-                    raw_persisted=False,
-                    created_at=billed_at,
-                )
-            )
-        added += 1
-
-    db.add(
-        AuditLog(
-            user_id=user_id,
-            subscription_id=None,
-            event_type="SUBSCRIPTIONS_AUTO_POPULATED",
-            detail=f"Automatically loaded {added} recurring subscriptions for your account.",
-            created_at=now,
-        )
-    )
-    db.flush()
-    run_autonomous_cycle(db, user_id)
-    return added
+    return 0
 
 
 def policy_to_dict(policy: AgentPolicy) -> dict[str, Any]:
@@ -780,6 +750,135 @@ def parse_invoice_metadata(
         "parsed_with": "heuristic",
     }
 
+def _extract_email_text(msg: email.message.Message) -> str:
+    if msg.is_multipart():
+        parts: list[str] = []
+        for part in msg.walk():
+            ctype = part.get_content_type()
+            disp = str(part.get("Content-Disposition") or "").lower()
+            if "attachment" in disp:
+                continue
+            if ctype in ("text/plain", "text/html"):
+                payload = part.get_payload(decode=True)
+                if payload:
+                    charset = part.get_content_charset() or "utf-8"
+                    text_part = payload.decode(charset, errors="replace")
+                    if ctype == "text/html":
+                        text_part = re.sub(r"<[^>]+>", " ", text_part)
+                    parts.append(re.sub(r"\s+", " ", text_part).strip())
+        return "\n".join(p for p in parts if p)
+    payload = msg.get_payload(decode=True)
+    if not payload:
+        return ""
+    charset = msg.get_content_charset() or "utf-8"
+    raw = payload.decode(charset, errors="replace")
+    if msg.get_content_type() == "text/html":
+        raw = re.sub(r"<[^>]+>", " ", raw)
+    return re.sub(r"\s+", " ", raw).strip()
+
+
+def scan_email_for_subscriptions(db: Session, user_id: int, max_messages: int = 100) -> dict[str, Any]:
+    if not IMAP_USER or not IMAP_PASS:
+        return {
+            "scanned": False,
+            "reason": "IMAP_USER or IMAP_PASS is not configured",
+            "ingested_count": 0,
+        }
+
+    policy = get_or_create_policy(db, user_id)
+    try:
+        selected_senders = [s.strip().lower() for s in json.loads(policy.selected_senders_json or "[]") if s.strip()]
+    except Exception:
+        selected_senders = []
+
+    ingested = 0
+    matched = 0
+
+    client = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, timeout=15)
+    try:
+        try:
+            client.login(IMAP_USER, IMAP_PASS)
+        except imaplib.IMAP4.error as exc:
+            return {
+                "scanned": False,
+                "reason": f"IMAP authentication failed: {exc}",
+                "ingested_count": 0,
+            }
+
+        status, _ = client.select(IMAP_MAILBOX, readonly=True)
+        if status != "OK":
+            return {"scanned": False, "reason": f"Could not open mailbox {IMAP_MAILBOX}", "ingested_count": 0}
+
+        _, data = client.search(None, "ALL")
+        msg_ids = (data[0] or b"").split()[-max_messages:]
+
+        for mid in reversed(msg_ids):
+            _, msg_data = client.fetch(mid, "(RFC822)")
+            raw_bytes = None
+            for item in msg_data or []:
+                if isinstance(item, tuple) and len(item) >= 2:
+                    raw_bytes = item[1]
+                    break
+            if not raw_bytes:
+                continue
+
+            parsed_msg = email.message_from_bytes(raw_bytes)
+            sender = str(email.utils.parseaddr(parsed_msg.get("From", ""))[1] or "").strip().lower()
+            subject = str(parsed_msg.get("Subject") or "").strip()
+            body_text = _extract_email_text(parsed_msg)
+            haystack = f"{sender} {subject} {body_text}".lower()
+
+            sender_ok = not selected_senders or any(s in sender for s in selected_senders)
+            billing_ok = any(
+                kw in haystack
+                for kw in (
+                    "invoice",
+                    "receipt",
+                    "subscription",
+                    "renewal",
+                    "autopay",
+                    "mandate",
+                    "inr",
+                    "₹",
+                    "rs.",
+                    "google",
+                    "gemini",
+                    "plan",
+                    "payment",
+                    "charged",
+                    "billing",
+                    "membership",
+                )
+            )
+            if not (sender_ok and billing_ok):
+                continue
+
+            matched += 1
+            res = ingest_billing_email(
+                db,
+                user_id,
+                {
+                    "sender": sender,
+                    "subject": subject,
+                    "raw_text": body_text[:3500],
+                    "currency": "INR",
+                },
+            )
+            print(f"IMAP MATCH: sender={sender} subject={subject!r} result={res}", flush=True)
+            if res.get("accepted") and not res.get("deduplicated"):
+                ingested += 1
+    finally:
+        try:
+            client.logout()
+        except Exception:
+            pass
+
+    return {
+        "scanned": True,
+        "mailbox": IMAP_MAILBOX,
+        "matched_messages": matched,
+        "ingested_count": ingested,
+    }
 
 def _monthly_equivalent(amount: float, billing_cycle: str) -> float:
     amt = float(amount or 0.0)
@@ -1211,11 +1310,28 @@ def ingest_billing_email(
             billing_cycle=payload.get("billing_cycle") or "monthly",
         )
 
+        raw_digest = hashlib.sha256((payload.get("raw_text") or "").encode("utf-8")).hexdigest()[:16]
+        subj_clean = (payload.get("subject") or "").strip().lower()
         fp = hashlib.sha256(
-            f"email:{user_id}:{parsed['merchant']}:{parsed['amount']}:{(payload.get('subject') or '')[:40]}:{now.strftime('%Y-%m-%d-%H-%M')}".encode()
+            f"email:{user_id}:{sender or ''}:{parsed['merchant'].lower()}:{parsed['amount']}:{parsed['currency']}:{parsed['billing_cycle']}:{subj_clean}:{raw_digest}".encode("utf-8")
         ).hexdigest()
-        if db.query(IngestedSignal).filter(IngestedSignal.fingerprint == fp).first():
+
+        dedup_window = now - timedelta(minutes=5)
+        recent_dup = (
+            db.query(IngestedSignal)
+            .filter(
+                IngestedSignal.user_id == user_id,
+                IngestedSignal.fingerprint == fp,
+                IngestedSignal.created_at >= dedup_window,
+            )
+            .first()
+        )
+        if recent_dup:
             return {"accepted": True, "deduplicated": True, "raw_persisted": False}
+
+        existing_fp = db.query(IngestedSignal).filter(IngestedSignal.fingerprint == fp).first()
+        if existing_fp:
+            fp = hashlib.sha256(f"{fp}:{now.timestamp()}".encode("utf-8")).hexdigest()
 
         db.add(
             IngestedSignal(
@@ -1565,6 +1681,7 @@ class BackgroundAgentWorker:
             "last_tick_users": self.last_tick_users,
             "last_tick_error": self.last_tick_error,
         }
+
 
 
 worker = BackgroundAgentWorker(interval_seconds=int(os.getenv("AGENT_TICK_SECONDS", "300")))

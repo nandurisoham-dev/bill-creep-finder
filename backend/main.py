@@ -47,6 +47,7 @@ from functions import (
     utc_now,
     verify_password,
     worker,
+    scan_email_for_subscriptions
 )
 
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
@@ -155,6 +156,10 @@ class OverrideIn(BaseModel):
     mode: str = Field(default="resolve", pattern="^(resolve|pause|dismiss)$")
     note: str | None = Field(default=None, max_length=300)
 
+class LoginIn(BaseModel):
+    email: str | None = Field(default=None, max_length=120)
+    username: str | None = Field(default=None, max_length=120)
+    password: str = Field(min_length=1, max_length=200)
 
 @app.get("/health")
 def health():
@@ -197,18 +202,13 @@ def register(payload: RegisterIn, db: Session = Depends(get_db)):
 
 
 @app.post("/auth/login")
-def login(
-    email: str | None = Body(default=None),
-    username: str | None = Body(default=None),
-    password: str = Body(...),
-    db: Session = Depends(get_db),
-):
-    raw_identifier = (email or username or "").strip().lower()
+def login(payload: LoginIn, db: Session = Depends(get_db)):
+    raw_identifier = (payload.email or payload.username or "").strip().lower()
     if not is_valid_email(raw_identifier):
         raise HTTPException(status_code=422, detail="Please enter a valid email address")
 
     user = db.query(User).filter(User.user_name == raw_identifier).first()
-    if not user or not verify_password(password, user.password_hash):
+    if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
 
     get_or_create_policy(db, user.id, default_email=user.user_name)
@@ -324,6 +324,16 @@ def ingest_email_webhook(
 ):
     return ingest_billing_email(db, current_user.id, payload.model_dump())
 
+@app.post("/agent/scan-email")
+def scan_email_inbox(
+    _: str | None = Depends(verify_optional_agent_key),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    result = scan_email_for_subscriptions(db, current_user.id)
+    if not result.get("scanned") and result.get("reason", "").startswith("IMAP_USER"):
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=result["reason"])
+    return result
 
 @app.post("/agent/simulate-cycle")
 def simulate_cycle(

@@ -225,6 +225,8 @@ export default function App() {
               <ZeroEntryPanel
                 channels={channels}
                 statusInfo={statusInfo}
+                callApi={callApi}
+                onRefresh={() => refreshAll()}
                 onNotify={notify}
               />
               <SubscriptionSection
